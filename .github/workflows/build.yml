@@ -30,6 +30,10 @@ jobs:
             bin: |
               target/release/mqtt-manager.exe
               target/release/mqtt-manager-tui.exe
+          - os: macos-latest
+            bin: |
+              target/release/mqtt-manager
+              target/release/mqtt-manager-tui
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -4,6 +4,10 @@ version = "0.2.0"
 edition = "2021"
 description = "MQTT client with GUI and TUI: live topic tree, per-topic history, publish"
 license = "MIT"
+repository = "https://github.com/aikitori/mqtt-manager"
+readme = "README.md"
+keywords = ["mqtt", "mqtt5", "tui", "egui", "iot"]
+categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [dependencies]
 eframe = { version = "0.29", optional = true }
@@ -48,3 +52,18 @@ lto = "thin"
 rcgen = "0.13"
 rumqttd = "0.19"
 
+
+[package.metadata.deb]
+maintainer = "aikitori <88290076+aikitori@users.noreply.github.com>"
+copyright = "2026, aikitori"
+license-file = ["LICENSE", "0"]
+extended-description = "MQTT client for developers with a desktop GUI (mqtt-manager) and a terminal UI (mqtt-manager-tui): live topic tree, per-topic history, publish, MQTT 3.1.1 and 5."
+section = "net"
+priority = "optional"
+depends = "$auto, libgl1, libxkbcommon0, libxkbcommon-x11-0"
+assets = [
+    ["target/release/mqtt-manager", "usr/bin/", "755"],
+    ["target/release/mqtt-manager-tui", "usr/bin/", "755"],
+    ["packaging/mqtt-manager.desktop", "usr/share/applications/", "644"],
+    ["README.md", "usr/share/doc/mqtt-manager/README.md", "644"],
+]

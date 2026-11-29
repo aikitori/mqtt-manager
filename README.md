@@ -5,40 +5,66 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-stable-orange.svg)
 ![MQTT](https://img.shields.io/badge/MQTT-3.1.1%20%7C%205-660066.svg)
-![platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg)
+![platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey.svg)
 
 An MQTT client for developers, with a desktop GUI and a terminal UI. Watch a broker as a live topic tree,
 inspect the history of every topic and publish messages, over MQTT 3.1.1 or MQTT 5.
 
 > **Note:** this is a side project, vibecoded for fun. It works for me and is tested, but expect rough edges.
 
-![GUI with three connections in tabs](docs/gui.png)
+![GUI: stress test tab with chart and diff, second tab in the background](docs/gui.png)
 
 ## Features
 
+**Watching**
 - Several brokers at once, one tab per connection; background tabs keep receiving
-- Live topic tree with message counts and last value, new messages highlighted, filter as you type,
-  natural order (`dev2` before `dev10`)
-- Per-topic history with sequence numbers, millisecond timestamps, Δt, QoS, retain flag and size
-- Payload view as pretty JSON, text or hex dump
-- Publish with QoS and retain; recently published messages can be resent
-- MQTT 3.1.1 and MQTT 5 per profile; MQTT 5 properties (content type, response topic, correlation data,
-  message expiry, user properties) are shown and can be set when publishing
-- Runtime numbers for developers: msg/s, memory, dropped messages, frame and ingest time
-- Connection profiles: TLS via rustls with system certificates, username/password, subscription filters,
-  subscription QoS
-- Built-in mock broker: host `mock` for sample data, `mock-stress` for about 20,000 msg/s on 5,000 topics
-- Presets for public test brokers (test.mosquitto.org, broker.hivemq.com, broker.emqx.io)
-- Sans or monospace UI font, English UI; more languages can be added as plain TOML files
+- Live topic tree with counts and last value, new messages highlighted, natural order (`dev2` before `dev10`)
+- Filter by topic name or search inside payloads; pin topics to keep them on top
+- Pause the view while messages keep arriving in a bounded buffer
+- Change subscriptions on the fly, without reconnecting
 
-| Terminal UI | Stress test (20k msg/s) | Profiles |
+**Inspecting**
+- Per-topic history with sequence numbers, millisecond timestamps, Δt, QoS, retain flag and size
+- Payload views: pretty JSON, text, hex, Base64, MessagePack, CBOR, raw Protobuf and Sparkplug B
+  (detected automatically on `spBv1.0/` topics)
+- What changed since the previous message (JSON field diff with numeric deltas) and a chart of numeric
+  values over the history (sparkline in the TUI)
+- MQTT 5 properties: content type, response topic, correlation data, expiry, user properties
+- Export a topic or subtree as JSON Lines
+
+**Publishing**
+- QoS, retain and MQTT 5 properties; recently published messages and saved templates
+- Repeated publishing for load tests, with `{n}`, `{ts}`, `{iso}` and `{rand}` placeholders
+- Delete retained messages of a topic or a whole subtree
+
+**Connecting**
+- MQTT 3.1.1 and MQTT 5, TCP or WebSocket (`ws://`, `wss://`)
+- TLS with system certificates, an extra CA file, client certificates (mutual TLS) or, for self-signed
+  test brokers, an explicit insecure mode
+- Last will, keep-alive, clean or persistent sessions, MQTT 5 session expiry
+- Presets for public test brokers (test.mosquitto.org, broker.hivemq.com, broker.emqx.io)
+- Built-in mock broker: host `mock` for sample data, `mock-stress` for about 20,000 msg/s on 5,000 topics
+
+**Built for developers**
+- Runtime numbers: msg/s, memory, dropped messages, frame and ingest time
+- Light, dark or system theme; sans or monospace font; English UI, more languages as TOML files
+
+| Terminal UI | Sparkplug B | Profiles |
 |---|---|---|
-| ![TUI](docs/tui.png) | ![Stress test](docs/stress.png) | ![Profiles](docs/profiles.png) |
+| ![TUI with payload search, sparkline and diff](docs/tui.png) | ![Sparkplug B decoding](docs/stress.png) | ![Profiles](docs/profiles.png) |
 
 ## Install
 
-Download the binaries for Linux or Windows from the
-[latest release](https://github.com/aikitori/mqtt-manager/releases/latest), or build from source:
+Download from the [latest release](https://github.com/aikitori/mqtt-manager/releases/latest):
+
+| File | |
+|---|---|
+| `mqtt-manager_<version>_amd64.deb` | Debian/Ubuntu package (`sudo apt install ./mqtt-manager_*.deb`), with desktop entry |
+| `…-linux-x86_64.tar.gz` | Linux binaries (glibc 2.35 or newer) |
+| `…-windows-x86_64.zip` | Windows binaries |
+| `…-macos-arm64.tar.gz` | macOS binaries for Apple silicon (unsigned: `xattr -d com.apple.quarantine mqtt-manager*`) |
+
+Or build from source:
 
 ```sh
 cargo install --git https://github.com/aikitori/mqtt-manager
@@ -73,8 +99,19 @@ mqtt-manager-tui -H broker.local --tls -V 5 -u me   # MQTT 5 over TLS, password 
 Tabs: `Ctrl+T` new, `Ctrl+W` close, `Ctrl+Tab` next in the GUI; `t`, `w`, `[`/`]` and `1`–`9` in the TUI.
 Open tabs are remembered and restored on the next start.
 
-TUI keys: arrows or `hjkl` to move, `Tab` to switch pane, `/` filter, `v` payload view, `L` live, `p` publish,
-`y`/`Y` copy topic/payload (OSC 52, works over SSH), `c` connect, `n`/`N` change profile, `?` all keys.
+TUI keys:
+
+| Key | | Key | |
+|---|---|---|---|
+| arrows, `hjkl` | move, fold | `Tab` | switch pane |
+| `/` | filter topics | `f` | search payloads |
+| `v` | payload view | `L` | live |
+| `p` | publish (`Ctrl+R` repeats) | `X` | stop repeating |
+| `s` | change subscriptions | `P` | pause |
+| `*` / `'` | pin / next pinned | `e` | export subtree |
+| `D` | delete retained in subtree | `y` / `Y` | copy topic / payload (OSC 52) |
+| `c` | connect | `n` / `N` | change profile |
+| `?` | all keys | `q` | quit |
 
 ## Configuration
 
@@ -86,6 +123,7 @@ history_limit = 1000   # messages kept per topic
 memory_mb = 512        # memory for stored messages, per connection
 language = "auto"      # or a code from locales/, e.g. "en"
 font = "sans"          # GUI font: "sans" or "mono"
+theme = "system"       # "system", "light" or "dark"
 
 [[profiles]]
 name = "Home broker"
@@ -97,6 +135,14 @@ username = "viewer"
 password = ""          # stored in plain text
 topics = "home/#, zigbee2mqtt/#"
 qos = 0                # subscription QoS
+ca_file = ""           # extra CA (PEM); cert_file / key_file for mutual TLS
+tls_insecure = false   # accept any server certificate (self-signed test brokers only)
+websocket = false      # ws:// or wss://, path in ws_path (default "/mqtt")
+keep_alive = 30
+clean_session = true   # false keeps the broker session (stable client ID is derived if empty)
+session_expiry = 0     # MQTT 5, seconds
+will_topic = ""        # last will; will_payload, will_qos, will_retain
+pinned = ["home/livingroom/climate"]
 ```
 
 ## Performance and memory
@@ -149,10 +195,11 @@ and exits.
 
 ## Known limitations
 
-- TLS uses the system certificate store; custom CA files and client certificates are not supported yet.
-- The TUI publishes without MQTT 5 properties (it shows received ones).
 - MQTT 5 topic aliases are not offered to the broker.
-- Passwords are stored in plain text.
+- Passwords are stored in plain text in `config.toml` (the file is readable by your user only on Linux and
+  macOS). A system keyring would need D-Bus on Linux and is left out for now.
+- The TUI publishes MQTT 5 content type and user properties; the GUI also response topic, correlation data
+  and expiry.
 - The public test broker presets are untested from the development environment (outbound MQTT is blocked
   there); anyone can publish on those brokers, so the presets use narrow filters.
 

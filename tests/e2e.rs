@@ -325,6 +325,7 @@ fn filters_change_without_reconnect() {
     connected(&mut mon, &profile(Protocol::V5, "e2e/live/a/#"));
     let before = mon.tree.messages;
     assert!(mon.set_filters("e2e/live/b/#"));
+    assert!(mon.connection.ends_with("filter e2e/live/b/#"), "{}", mon.connection);
     std::thread::sleep(Duration::from_millis(300));
     mon.publish("e2e/live/a/x".into(), b"old".to_vec(), 1, false, None);
     mon.publish("e2e/live/b/x".into(), b"new".to_vec(), 1, false, None);
@@ -405,7 +406,7 @@ fn websocket_transport() {
     connected(&mut mon, &p);
     mon.publish("e2e/ws/x".into(), b"over websocket".to_vec(), 1, false, None);
     wait(&mut mon, "message over websocket", |m| m.tree.get("e2e/ws/x").is_some());
-    assert!(mon.connection.contains("ws://") || mon.connection.contains("mqtt://"), "{}", mon.connection);
+    assert!(mon.connection.starts_with("ws://"), "{}", mon.connection);
 }
 
 #[test]

@@ -54,6 +54,8 @@ pub struct Monitor {
     pub ingest_batch: usize,
     /// Human-readable description of the current connection.
     pub connection: String,
+    /// `connection` without the filter part, so live filter changes can update it.
+    connection_base: String,
     /// Latest non-fatal problem reported by the connection (cleared on connect).
     pub notice: Option<String>,
     /// Protocol of the current or last connection.
@@ -80,6 +82,7 @@ impl Monitor {
             ingest_time: Duration::ZERO,
             ingest_batch: 0,
             connection: String::new(),
+            connection_base: String::new(),
             notice: None,
             protocol: Protocol::V311,
             paused: false,
@@ -106,18 +109,24 @@ impl Monitor {
         self.repeat = None;
         self.paused = false;
         let filters = profile.filters().join(" ");
-        self.connection = if profile.is_mock() {
-            format!("{} · {} · filter {filters}", profile.host.trim(), profile.protocol.label())
+        self.connection_base = if profile.is_mock() {
+            format!("{} · {}", profile.host.trim(), profile.protocol.label())
         } else {
+            let scheme = match (profile.websocket, profile.tls) {
+                (true, true) => "wss://",
+                (true, false) => "ws://",
+                (false, true) => "mqtts://",
+                (false, false) => "mqtt://",
+            };
             format!(
-                "{}{}:{} · {} · sub QoS {} · filter {filters}",
-                if profile.tls { "mqtts://" } else { "mqtt://" },
+                "{scheme}{}:{} · {} · sub QoS {}",
                 profile.host.trim(),
                 profile.port,
                 profile.protocol.label(),
                 profile.qos,
             )
         };
+        self.connection = format!("{} · filter {filters}", self.connection_base);
         self.backend.connect(profile);
         self.status = Status::Connecting;
     }
@@ -181,6 +190,7 @@ impl Monitor {
             text.split([',', ' ', '\t', '\n']).filter(|f| !f.is_empty()).map(String::from).collect();
         let filters = if filters.is_empty() { vec!["#".to_owned()] } else { filters };
         self.filters = filters.join(" ");
+        self.connection = format!("{} · filter {}", self.connection_base, self.filters);
         self.backend.send(Command::SetFilters(filters))
     }
 

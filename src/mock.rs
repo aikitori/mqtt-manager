@@ -100,9 +100,11 @@ pub async fn run(profile: Profile, mut commands: UnboundedReceiver<Command>, sin
                 *sent += 1;
                 let (topic, payload) = (expand(&spec.topic, *sent), expand(&spec.payload, *sent));
                 let (qos, retain, props, total, done) = (spec.qos, spec.retain, spec.props.clone(), spec.count, *sent);
+                let slow = spec.interval_ms >= 100;
                 broker.publish(topic, payload.into_bytes(), qos, retain, props);
                 let finished = total > 0 && done >= total;
-                if finished || done % 10 == 0 {
+                // Report every message when slow, every tenth when fast.
+                if finished || slow || done % 10 == 0 {
                     sink.repeat(RepeatStatus { sent: done, total, running: !finished });
                 }
                 if finished {

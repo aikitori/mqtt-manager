@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use mqtt_manager::config::{Config, Profile, Protocol};
 use mqtt_manager::monitor::{fmt, Monitor};
-use mqtt_manager::mqtt::Status;
+use mqtt_manager::mqtt::{Props, RepeatSpec, Status};
 use mqtt_manager::payload::{self, View};
 use mqtt_manager::tree::NodeId;
 use mqtt_manager::{i18n, t};
@@ -39,6 +39,13 @@ const KEYS: &[(&str, &str)] = &[
     ("c", "tui.keys.connect"),
     ("n / N", "tui.keys.profile"),
     ("x", "tui.keys.clear"),
+    ("f", "tui.keys.search_payload"),
+    ("s", "tui.keys.subscribe"),
+    ("P", "tui.keys.pause"),
+    ("* / '", "tui.keys.pin"),
+    ("e", "tui.keys.export"),
+    ("D", "tui.keys.delete_retained"),
+    ("X", "tui.keys.stop_repeat"),
     ("t / w", "tui.keys.tab_new_close"),
     ("[ / ] / 1-9", "tui.keys.tab_switch"),
     ("q / Ctrl+C", "tui.keys.quit"),
@@ -57,14 +64,54 @@ enum Mode {
     Filter,
     Publish,
     Help,
+    /// Waiting for y/n before deleting the retained topics in `Tui::confirm`.
+    Confirm,
+    /// Editing the subscription filters in `Tui::sub_edit`.
+    Subscribe,
 }
 
+#[derive(Default)]
 struct PublishForm {
     topic: String,
     payload: String,
     qos: u8,
     retain: bool,
+    /// MQTT 5 only.
+    content_type: String,
+    /// MQTT 5 only: `key=value; key=value`.
+    user_props: String,
+    repeat_ms: String,
+    repeat_count: String,
     field: usize,
+}
+
+const FORM_FIELDS: usize = 8;
+
+impl PublishForm {
+    fn props(&self) -> Option<Props> {
+        let content_type = Some(self.content_type.trim().to_owned()).filter(|s| !s.is_empty());
+        let user: Vec<(String, String)> = self
+            .user_props
+            .split(';')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
+        let props = Props { content_type, user, ..Props::default() };
+        (!props.is_empty()).then_some(props)
+    }
+
+    fn text_mut(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 => Some(&mut self.topic),
+            1 => Some(&mut self.payload),
+            4 => Some(&mut self.content_type),
+            5 => Some(&mut self.user_props),
+            6 => Some(&mut self.repeat_ms),
+            7 => Some(&mut self.repeat_count),
+            _ => None,
+        }
+    }
 }
 
 /// Everything that belongs to one connection.
@@ -83,6 +130,8 @@ struct Tab {
     view: View,
     rendered: Option<(u64, View, String)>,
     filter: String,
+    /// The filter searches payloads instead of topic names.
+    search_payload: bool,
 }
 
 impl Tab {
@@ -101,6 +150,7 @@ impl Tab {
             view: View::Auto,
             rendered: None,
             filter: String::new(),
+            search_payload: false,
         }
     }
 }
@@ -113,6 +163,8 @@ struct Tui {
     active: usize,
     focus: Focus,
     mode: Mode,
+    confirm: Vec<String>,
+    sub_edit: String,
     form: PublishForm,
     notice: Option<String>,
     draw_time: Duration,
@@ -235,7 +287,9 @@ impl Tui {
             active: 0,
             focus: Focus::Tree,
             mode: Mode::Normal,
-            form: PublishForm { topic: String::new(), payload: String::new(), qos: 0, retain: false, field: 0 },
+            form: PublishForm { repeat_ms: "1000".into(), repeat_count: "10".into(), ..PublishForm::default() },
+            confirm: Vec::new(),
+            sub_edit: String::new(),
             notice: None,
             draw_time: Duration::ZERO,
             tree_height: 10,
@@ -331,14 +385,20 @@ impl Tui {
 
     fn refresh_rows(&mut self) {
         let filter = self.tab.filter.trim();
-        let key = (
-            self.tab.mon.tree.structure,
-            if filter.is_empty() { 0 } else { self.tab.mon.tree.topics },
-            filter.to_owned(),
-        );
+        // Payload search depends on every new value: refresh it at most 4x per second.
+        let second = if filter.is_empty() {
+            0
+        } else if self.tab.search_payload {
+            (mqtt_manager::mqtt::now_ms() / 250) as usize | 1 << 62
+        } else {
+            self.tab.mon.tree.topics
+        };
+        let key = (self.tab.mon.tree.structure, second, filter.to_owned());
         if self.tab.rows_key.as_ref() != Some(&key) {
             if filter.is_empty() {
                 self.tab.mon.tree.visible_rows(&mut self.tab.rows);
+            } else if self.tab.search_payload {
+                self.tab.mon.tree.matching_payload(filter, &mut self.tab.rows);
             } else {
                 self.tab.mon.tree.matching(filter, &mut self.tab.rows);
             }
@@ -362,7 +422,60 @@ impl Tui {
             Mode::Filter => self.key_filter(k),
             Mode::Publish => self.key_publish(k),
             Mode::Normal => self.key_normal(k),
+            Mode::Confirm => {
+                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    let n = self.tab.mon.delete_retained(&self.confirm);
+                    self.notice = Some(t!("retained.deleted", n = n));
+                }
+                self.confirm.clear();
+                self.mode = Mode::Normal;
+            }
+            Mode::Subscribe => match k.code {
+                KeyCode::Esc => self.mode = Mode::Normal,
+                KeyCode::Enter => {
+                    let text = self.sub_edit.clone();
+                    self.tab.mon.set_filters(&text);
+                    self.notice = Some(t!("tui.filters_set", filters = self.tab.mon.filters.clone()));
+                    self.mode = Mode::Normal;
+                }
+                KeyCode::Backspace => {
+                    self.sub_edit.pop();
+                }
+                KeyCode::Char(c) => self.sub_edit.push(c),
+                _ => {}
+            },
         }
+    }
+
+    /// Pins or unpins the selected topic; stored in the profile and saved.
+    fn toggle_pin(&mut self) {
+        let Some(id) = self.tab.selected else { return };
+        let path = self.tab.mon.tree.node(id).path.to_string();
+        let pinned = &mut self.tab.profile.pinned;
+        if let Some(i) = pinned.iter().position(|p| *p == path) {
+            pinned.remove(i);
+        } else {
+            pinned.push(path);
+        }
+        if let Some(i) = self.config.profile_index(&self.tab.profile.name) {
+            self.config.profiles[i].pinned = self.tab.profile.pinned.clone();
+            if let Err(e) = self.config.save() {
+                self.notice = Some(t!("config.not_saved", error = e));
+            }
+        }
+    }
+
+    /// Selects the next pinned topic after the current one.
+    fn next_pin(&mut self) {
+        let ids: Vec<NodeId> = self.tab.profile.pinned.iter().filter_map(|p| self.tab.mon.tree.get(p)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let pos = self.tab.selected.and_then(|s| ids.iter().position(|&i| i == s));
+        let next = ids[pos.map_or(0, |p| (p + 1) % ids.len())];
+        self.tab.filter.clear();
+        self.tab.mon.tree.reveal(next);
+        self.select(next);
     }
 
     fn key_filter(&mut self, k: KeyEvent) {
@@ -382,39 +495,73 @@ impl Tui {
     }
 
     fn key_publish(&mut self, k: KeyEvent) {
-        let f = &mut self.form;
+        let v5 = self.tab.mon.protocol == mqtt_manager::config::Protocol::V5;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let f = &mut self.form;
+        // MQTT 5 fields are skipped for 3.1.1 connections.
+        let step = |field: usize, forward: bool| {
+            let mut x = field;
+            loop {
+                x = if forward { (x + 1) % FORM_FIELDS } else { (x + FORM_FIELDS - 1) % FORM_FIELDS };
+                if v5 || !(4..=5).contains(&x) {
+                    return x;
+                }
+            }
+        };
         match k.code {
             KeyCode::Esc => self.mode = Mode::Normal,
-            KeyCode::Tab => f.field = (f.field + 1) % 4,
-            KeyCode::BackTab => f.field = (f.field + 3) % 4,
+            KeyCode::Tab => f.field = step(f.field, true),
+            KeyCode::BackTab => f.field = step(f.field, false),
             KeyCode::Enter => self.send(),
+            KeyCode::Char('r') if ctrl => self.start_repeat(),
             KeyCode::Char('j') if ctrl && f.field == 1 => f.payload.push('\n'),
-            KeyCode::Char('u') if ctrl => match f.field {
-                0 => f.topic.clear(),
-                1 => f.payload.clear(),
-                _ => {}
-            },
-            KeyCode::Backspace => match f.field {
-                0 => {
-                    f.topic.pop();
+            KeyCode::Char('u') if ctrl => {
+                if let Some(t) = f.text_mut() {
+                    t.clear();
                 }
-                1 => {
-                    f.payload.pop();
+            }
+            KeyCode::Backspace => {
+                if let Some(t) = f.text_mut() {
+                    t.pop();
                 }
-                _ => {}
-            },
+            }
             KeyCode::Left if f.field == 2 => f.qos = f.qos.saturating_sub(1),
             KeyCode::Right if f.field == 2 => f.qos = (f.qos + 1).min(2),
             KeyCode::Char(c) => match f.field {
-                0 => f.topic.push(c),
-                1 => f.payload.push(c),
                 2 if ('0'..='2').contains(&c) => f.qos = c as u8 - b'0',
                 3 if c == ' ' => f.retain = !f.retain,
-                _ => {}
+                6 | 7 if !c.is_ascii_digit() => {}
+                _ => {
+                    if let Some(t) = f.text_mut() {
+                        t.push(c);
+                    }
+                }
             },
             _ => {}
         }
+    }
+
+    fn start_repeat(&mut self) {
+        let topic = self.form.topic.trim().to_owned();
+        if topic.is_empty() || topic.contains(['+', '#']) {
+            self.notice = Some(t!("publish.bad_topic").into());
+            return;
+        }
+        if self.tab.mon.status != Status::Connected {
+            self.notice = Some(t!("publish.not_connected").into());
+            return;
+        }
+        let spec = RepeatSpec {
+            topic,
+            payload: self.form.payload.clone(),
+            qos: self.form.qos,
+            retain: self.form.retain,
+            props: self.form.props(),
+            interval_ms: self.form.repeat_ms.parse().unwrap_or(1000).max(1),
+            count: self.form.repeat_count.parse().unwrap_or(0),
+        };
+        self.tab.mon.start_repeat(spec);
+        self.mode = Mode::Normal;
     }
 
     fn send(&mut self) {
@@ -428,7 +575,7 @@ impl Tui {
             self.form.payload.clone().into_bytes(),
             self.form.qos,
             self.form.retain,
-            None,
+            self.form.props(),
         ) {
             self.notice = Some(t!("publish.sent", topic = topic, n = self.form.payload.len()));
         }
@@ -444,11 +591,52 @@ impl Tui {
             KeyCode::Char('[') => self.switch_tab((self.active + self.tabs.len() - 1) % self.tabs.len()),
             KeyCode::Char(c @ '1'..='9') => self.switch_tab(c as usize - '1' as usize),
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char('/') => {
+            KeyCode::Char('P') => self.tab.mon.paused = !self.tab.mon.paused,
+            KeyCode::Char('X') => self.tab.mon.stop_repeat(),
+            KeyCode::Char('*') => self.toggle_pin(),
+            KeyCode::Char('\'') => self.next_pin(),
+            KeyCode::Char('s') => {
+                self.sub_edit = self.tab.mon.filters.clone();
+                self.mode = Mode::Subscribe;
+            }
+            KeyCode::Char('f') => {
+                self.tab.search_payload = true;
+                self.tab.rows_key = None;
                 self.mode = Mode::Filter;
                 self.focus = Focus::Tree;
             }
-            KeyCode::Esc if !self.tab.filter.is_empty() => self.tab.filter.clear(),
+            KeyCode::Char('e') => {
+                if let Some(id) = self.tab.selected {
+                    let path = self.tab.mon.tree.node(id).path.to_string();
+                    let file = mqtt_manager::monitor::export_path(&self.tab.profile.name, &path);
+                    self.notice = Some(match self.tab.mon.export(id, true, &file) {
+                        Ok(n) => t!("export.done", n = n, path = file.display()),
+                        Err(e) => t!("export.failed", error = e),
+                    });
+                }
+            }
+            KeyCode::Char('D') => {
+                if let Some(id) = self.tab.selected {
+                    self.confirm = self.tab.mon.retained_topics(id, true);
+                    if self.confirm.is_empty() {
+                        self.notice = Some(t!("retained.none").into());
+                    } else {
+                        self.mode = Mode::Confirm;
+                    }
+                }
+            }
+            KeyCode::Char('/') => {
+                self.tab.search_payload = false;
+                self.tab.rows_key = None;
+                self.mode = Mode::Filter;
+                self.focus = Focus::Tree;
+            }
+            KeyCode::Esc if !self.tab.filter.is_empty() => {
+                self.tab.filter.clear();
+                if let Some(id) = self.tab.selected {
+                    self.tab.mon.tree.reveal(id);
+                }
+            }
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     Focus::Tree => Focus::History,
@@ -610,9 +798,59 @@ impl Tui {
         }
     }
 
-    /// Rows the MQTT 5 properties of the shown message take in the info pane.
+    /// Rows the info pane needs beyond the two fixed lines.
     fn props_rows(&self) -> usize {
-        self.current_entry().and_then(|e| e.props.as_deref()).map_or(0, |p| fmt::props(p).len().min(8))
+        let props = self.current_entry().and_then(|e| e.props.as_deref()).map_or(0, |p| fmt::props(p).len().min(8));
+        let extra = match (self.tab.selected, self.current_entry()) {
+            (Some(id), Some(e)) => self.extra_info(id, e.seq).len(),
+            _ => 0,
+        };
+        props + extra
+    }
+
+    /// Sparkline of the first numeric field and the diff to the previous message.
+    fn extra_info(&self, id: NodeId, seq: u64) -> Vec<Line<'static>> {
+        const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let dim = Style::new().fg(Color::DarkGray);
+        let node = self.tab.mon.tree.node(id);
+        let mut out = Vec::new();
+        if let Some(newest) = node.last() {
+            if let Some(field) = mqtt_manager::analysis::numeric_fields(&newest.payload).into_iter().next() {
+                let values: Vec<f64> = node
+                    .history
+                    .iter()
+                    .rev()
+                    .take(60)
+                    .filter_map(|e| mqtt_manager::analysis::extract(&e.payload, &field))
+                    .collect();
+                if values.len() > 1 {
+                    let (lo, hi) = values.iter().fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+                    let bars: String = values
+                        .iter()
+                        .rev()
+                        .map(|v| {
+                            let x = if hi > lo { (v - lo) / (hi - lo) } else { 0.5 };
+                            BARS[((x * 7.0).round() as usize).min(7)]
+                        })
+                        .collect();
+                    let name = if field.is_empty() { "value".to_owned() } else { field };
+                    out.push(Line::from(vec![
+                        Span::styled(format!("{name}: "), dim),
+                        Span::styled(bars, Style::new().fg(Color::Cyan)),
+                        Span::styled(format!("  {lo} … {hi}"), dim),
+                    ]));
+                }
+            }
+        }
+        if let Ok(i) = node.history.binary_search_by_key(&seq, |e| e.seq) {
+            if i > 0 {
+                let changes = mqtt_manager::analysis::diff(&node.history[i - 1].payload, &node.history[i].payload);
+                for c in changes.iter().take(3) {
+                    out.push(Line::from(vec![Span::styled("Δ ", dim), Span::raw(c.clone())]));
+                }
+            }
+        }
+        out
     }
 
     fn current_entry(&self) -> Option<&mqtt_manager::tree::Entry> {
@@ -642,6 +880,27 @@ impl Tui {
         match self.mode {
             Mode::Publish => self.draw_publish(f),
             Mode::Help => draw_help(f),
+            Mode::Confirm => {
+                let area = centered(f.area(), 70, 5);
+                f.render_widget(Clear, area);
+                let mut lines = vec![Line::from(t!("retained.confirm", n = self.confirm.len())).bold()];
+                lines.push(
+                    Line::from(self.confirm.iter().take(3).cloned().collect::<Vec<_>>().join(", ")).fg(Color::DarkGray),
+                );
+                lines.push(Line::from(t!("tui.confirm_keys")).fg(Color::Yellow));
+                f.render_widget(
+                    Paragraph::new(lines).block(Block::bordered().border_style(Style::new().fg(Color::Yellow))),
+                    area,
+                );
+            }
+            Mode::Subscribe => {
+                let area = centered(f.area(), 80, 3);
+                f.render_widget(Clear, area);
+                let block = Block::bordered()
+                    .border_style(Style::new().fg(Color::Cyan))
+                    .title(format!(" {} ", t!("filters.tooltip")));
+                f.render_widget(Paragraph::new(format!("{}▏", self.sub_edit)).block(block), area);
+            }
             _ => {}
         }
     }
@@ -696,6 +955,17 @@ impl Tui {
         } else {
             spans.push(Span::styled(format!("  {}", t!("tui.connect_hint")), Style::new().fg(Color::DarkGray)));
         }
+        if self.tab.mon.paused {
+            let text = format!("  {}", t!("pause.resume", n = self.tab.mon.pending()));
+            spans.push(Span::styled(text, Style::new().fg(Color::Black).bg(Color::Yellow)));
+        }
+        if let Some(r) = self.tab.mon.repeat.filter(|r| r.running) {
+            let total = if r.total == 0 { "∞".to_owned() } else { r.total.to_string() };
+            spans.push(Span::styled(
+                format!("  {} (X)", t!("repeat.status", sent = r.sent, total = total)),
+                Style::new().fg(Color::Cyan),
+            ));
+        }
         if let Some(n) = self.notice.as_ref().or(self.tab.mon.notice.as_ref()) {
             spans.push(Span::styled(format!("  {n}"), Style::new().fg(Color::Yellow)));
         }
@@ -706,14 +976,14 @@ impl Tui {
         self.refresh_rows();
         let flat = self.flat();
         let title = if self.mode == Mode::Filter || flat {
-            format!(
-                " {} ",
-                t!(
-                    "tree.filter_title",
-                    filter = format!("{}{}", self.tab.filter, if self.mode == Mode::Filter { "▏" } else { "" }),
-                    n = self.tab.rows.len()
-                )
-            )
+            let filter = format!("{}{}", self.tab.filter, if self.mode == Mode::Filter { "▏" } else { "" });
+            let n = self.tab.rows.len();
+            let text = if self.tab.search_payload {
+                t!("tree.search_title", filter = filter, n = n)
+            } else {
+                t!("tree.filter_title", filter = filter, n = n)
+            };
+            format!(" {text} ")
         } else {
             format!(" {} ", t!("tree.title", n = self.tab.mon.tree.topics))
         };
@@ -758,6 +1028,9 @@ impl Tui {
                 spans.push(Span::raw(format!("{}{marker}", "  ".repeat(node.depth.saturating_sub(1) as usize))));
             }
             let label = if flat { &*node.path } else { &*node.name };
+            if self.tab.profile.pinned.iter().any(|p| **p == *node.path) {
+                spans.push(Span::styled("★ ", Style::new().fg(Color::Yellow)));
+            }
             let mut style = Style::new();
             if has_messages {
                 style = style.add_modifier(Modifier::BOLD);
@@ -853,6 +1126,9 @@ impl Tui {
             ]),
         ];
         let mut info_lines = info_lines;
+        for line in self.extra_info(id, msg.seq) {
+            info_lines.push(line);
+        }
         if let Some(props) = &msg.props {
             for (label, value) in fmt::props(props).into_iter().take(8) {
                 info_lines.push(Line::from(vec![Span::styled(format!("{label}: "), dim), Span::raw(value)]));
@@ -949,7 +1225,7 @@ impl Tui {
     }
 
     fn draw_publish(&self, f: &mut Frame) {
-        let area = centered(f.area(), 80, 14);
+        let area = centered(f.area(), 84, 17);
         f.render_widget(Clear, area);
         let block =
             Block::bordered().border_style(Style::new().fg(Color::Cyan)).title(format!(" {} ", t!("publish.dialog")));
@@ -964,8 +1240,42 @@ impl Tui {
             }
         };
         let cursor = |i: usize| if fm.field == i { "▏" } else { "" };
-        let [t, p, o] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(inner);
+        let [t, p, o, v5row, rep_row] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        if self.tab.mon.protocol == mqtt_manager::config::Protocol::V5 {
+            f.render_widget(
+                Line::from(vec![
+                    Span::styled(format!("{} ", t!("props.content_type")), mark(4)),
+                    Span::raw(format!("{}{}", fm.content_type, cursor(4))),
+                    Span::raw("   "),
+                    Span::styled(format!("{} ", t!("props.user")), mark(5)),
+                    Span::raw(format!("{}{}", fm.user_props, cursor(5))),
+                    Span::styled(
+                        if fm.user_props.is_empty() { " k=v; k=v" } else { "" },
+                        Style::new().fg(Color::DarkGray),
+                    ),
+                ]),
+                v5row,
+            );
+        }
+        f.render_widget(
+            Line::from(vec![
+                Span::styled(format!("{} ", t!("repeat.title")), Style::new().fg(Color::DarkGray)),
+                Span::styled(format!("{} ", t!("repeat.every")), mark(6)),
+                Span::raw(format!("{}{} ms", fm.repeat_ms, cursor(6))),
+                Span::raw("  "),
+                Span::styled(format!("{} ", t!("repeat.count")), mark(7)),
+                Span::raw(format!("{}{}", fm.repeat_count, cursor(7))),
+                Span::styled(format!("   {}", t!("tui.repeat_hint")), Style::new().fg(Color::DarkGray)),
+            ]),
+            rep_row,
+        );
         f.render_widget(
             Line::from(vec![
                 Span::styled(format!("{:<9}", t!("publish.topic_label")), mark(0)),
