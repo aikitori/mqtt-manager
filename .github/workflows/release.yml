@@ -1,6 +1,13 @@
 name: release
 
-# Builds the binaries for a published GitHub release and attaches them.
+# Builds the binaries for a published GitHub release, signs the Windows
+# executables via SignPath when configured, attaches build provenance
+# attestations and uploads everything to the release.
+#
+# Windows signing is optional and switches itself on once these are set
+# (see docs/RELEASING.md):
+#   repository variables: SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_POLICY_SLUG
+#   repository secret:    SIGNPATH_API_TOKEN
 on:
   release:
     types: [published]
@@ -12,6 +19,9 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+  actions: read
 
 jobs:
   assets:
@@ -38,6 +48,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release
       - run: cargo build --release
+
+      # --- Windows code signing (SignPath), skipped until configured ---
+      - name: Upload unsigned Windows executables
+        id: unsigned
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned
+          path: |
+            target/release/mqtt-manager.exe
+            target/release/mqtt-manager-tui.exe
+          if-no-files-found: error
+      - name: Sign with SignPath
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: Use signed executables
+        if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          Copy-Item signed/mqtt-manager.exe, signed/mqtt-manager-tui.exe target/release/ -Force
+          Get-AuthenticodeSignature target/release/*.exe | Format-Table Status, Path
+
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -46,7 +86,7 @@ jobs:
           cp target/release/mqtt-manager target/release/mqtt-manager-tui README.md LICENSE $dir/
           tar czf $dir.tar.gz $dir
           sha256sum $dir.tar.gz > $dir.tar.gz.sha256
-          gh release upload "$TAG" $dir.tar.gz $dir.tar.gz.sha256 --clobber
+          echo "ARCHIVE=$dir.tar.gz" >> $GITHUB_ENV
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -57,4 +97,27 @@ jobs:
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $dir.zip" | Out-File -Encoding ascii "$dir.zip.sha256"
-          gh release upload "$env:TAG" "$dir.zip" "$dir.zip.sha256" --clobber
+          "ARCHIVE=$dir.zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      # Provenance: proves which workflow run and commit built these files.
+      # Verify with: gh attestation verify <file> --repo aikitori/mqtt-manager
+      - name: Attest build provenance (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ env.ARCHIVE }}
+            target/release/mqtt-manager
+            target/release/mqtt-manager-tui
+      - name: Attest build provenance (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ env.ARCHIVE }}
+            target/release/mqtt-manager.exe
+            target/release/mqtt-manager-tui.exe
+
+      - name: Upload to release
+        shell: bash
+        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber

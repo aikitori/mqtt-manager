@@ -41,6 +41,11 @@ Download the binaries for Linux or Windows from the
 cargo install --git https://github.com/aikitori/mqtt-manager
 ```
 
+Each release archive has a SHA-256 checksum and a build provenance attestation:
+`gh attestation verify <file> --repo aikitori/mqtt-manager` checks that it was built by this repository's
+release workflow. The Windows executables are not code-signed yet (see [docs/RELEASING.md](docs/RELEASING.md)),
+so SmartScreen may warn on first start.
+
 | Binary | Feature | |
 |---|---|---|
 | `mqtt-manager` | `gui` | Desktop window |
