@@ -18,6 +18,8 @@ pub struct Profile {
     pub client_id: String,
     /// Subscription filters, separated by commas or whitespace.
     pub topics: String,
+    /// Subscription QoS (0 is the cheapest for watching).
+    pub qos: u8,
 }
 
 impl Default for Profile {
@@ -31,6 +33,7 @@ impl Default for Profile {
             password: String::new(),
             client_id: String::new(),
             topics: "#".into(),
+            qos: 0,
         }
     }
 }
@@ -40,9 +43,14 @@ impl Profile {
         Self { name: "Demo (Mock)".into(), host: "mock".into(), ..Self::default() }
     }
 
-    /// Host "mock" runs the built-in fake broker instead of a network connection.
+    pub fn stress() -> Self {
+        Self { name: "Stresstest (Mock)".into(), host: "mock-stress".into(), ..Self::default() }
+    }
+
+    /// Host "mock" or "mock-stress" runs the built-in fake broker instead of a network connection.
     pub fn is_mock(&self) -> bool {
-        self.host.trim().eq_ignore_ascii_case("mock")
+        let h = self.host.trim();
+        h.eq_ignore_ascii_case("mock") || h.eq_ignore_ascii_case("mock-stress")
     }
 
     pub fn filters(&self) -> Vec<String> {
@@ -75,12 +83,19 @@ pub struct Config {
     pub selected: usize,
     /// Messages kept per topic.
     pub history_limit: usize,
+    /// Memory for all stored messages, in MiB.
+    pub memory_mb: usize,
     pub profiles: Vec<Profile>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { selected: 0, history_limit: 1000, profiles: vec![Profile::mock(), Profile::default()] }
+        Self {
+            selected: 0,
+            history_limit: 1000,
+            memory_mb: 512,
+            profiles: vec![Profile::mock(), Profile::stress(), Profile::default()],
+        }
     }
 }
 
@@ -103,7 +118,11 @@ impl Config {
             self.profiles = Config::default().profiles;
         }
         self.selected = self.selected.min(self.profiles.len() - 1);
-        self.history_limit = self.history_limit.clamp(10, 100_000);
+        self.history_limit = self.history_limit.clamp(1, 100_000);
+        self.memory_mb = self.memory_mb.clamp(16, 64 * 1024);
+        for p in &mut self.profiles {
+            p.qos = p.qos.min(2);
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -122,8 +141,7 @@ mod tests {
 
     #[test]
     fn filters_split_and_default() {
-        let mut p = Profile::default();
-        p.topics = "home/#, zigbee2mqtt/+/state  tele/#".into();
+        let mut p = Profile { topics: "home/#, zigbee2mqtt/+/state  tele/#".into(), ..Profile::default() };
         assert_eq!(p.filters(), ["home/#", "zigbee2mqtt/+/state", "tele/#"]);
         p.topics = "  ".into();
         assert_eq!(p.filters(), ["#"]);

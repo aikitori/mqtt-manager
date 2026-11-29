@@ -1,11 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod config;
-mod mock;
-mod mqtt;
-mod payload;
-mod tree;
 
 use eframe::egui;
 

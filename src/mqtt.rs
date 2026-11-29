@@ -1,30 +1,27 @@
 //! Network side: one tokio task per connection, talking to the UI through channels.
 
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local};
-use eframe::egui;
 use rumqttc::{AsyncClient, MqttOptions, Outgoing, Packet, QoS, Transport};
 use tokio::sync::mpsc as tmpsc;
 
 use crate::config::Profile;
 
-#[derive(Clone, Debug)]
-pub struct Message {
+/// Messages waiting for the UI. Beyond this the inbox drops and counts.
+const MAX_PENDING: usize = 500_000;
+
+pub struct Incoming {
     pub topic: String,
-    pub payload: Vec<u8>,
+    pub payload: Box<[u8]>,
     pub qos: u8,
     pub retain: bool,
-    pub time: DateTime<Local>,
-    /// Assigned by the topic tree on insert; unique per tree.
-    pub seq: u64,
+    /// Unix time in milliseconds.
+    pub time_ms: i64,
 }
 
-impl Message {
-    pub fn new(topic: impl Into<String>, payload: Vec<u8>, qos: u8, retain: bool) -> Self {
-        Self { topic: topic.into(), payload, qos, retain, time: Local::now(), seq: 0 }
-    }
+pub fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,36 +32,69 @@ pub enum Status {
     Error(String),
 }
 
-pub enum AppEvent {
-    Status(Status),
-    Message(Message),
-}
-
 pub enum Command {
     Publish { topic: String, payload: Vec<u8>, qos: u8, retain: bool },
 }
 
-/// Sends events to the UI and wakes it up. Events carry the connection generation
-/// so the UI can drop late events from a connection it already closed.
+/// Shared between the network task and the UI. The network side appends,
+/// the UI swaps the whole batch out once per frame.
+#[derive(Default)]
+pub struct Inbox {
+    generation: u64,
+    pub messages: Vec<Incoming>,
+    pub status: Option<Status>,
+    pub dropped: u64,
+}
+
+pub type SharedInbox = Arc<Mutex<Inbox>>;
+
+/// How urgently the frontend should look at the inbox.
+pub enum Wake {
+    /// Status changed: redraw now.
+    Now,
+    /// First message of a new batch: redraw soon, more may follow.
+    Soon,
+}
+
+/// Frontend callback, e.g. an egui repaint request. Must be cheap.
+pub type Waker = Arc<dyn Fn(Wake) + Send + Sync>;
+
+/// Handle of one connection task. Writes are ignored once the UI has moved on
+/// to a newer connection (generation mismatch).
 #[derive(Clone)]
 pub struct Sink {
     generation: u64,
-    tx: mpsc::Sender<(u64, AppEvent)>,
-    ctx: egui::Context,
+    inbox: SharedInbox,
+    waker: Waker,
 }
 
 impl Sink {
     pub fn status(&self, status: Status) {
-        self.send(AppEvent::Status(status));
+        {
+            let mut inbox = self.inbox.lock().expect("inbox");
+            if inbox.generation != self.generation {
+                return;
+            }
+            inbox.status = Some(status);
+        }
+        (self.waker)(Wake::Now);
     }
 
-    pub fn message(&self, topic: String, payload: Vec<u8>, qos: u8, retain: bool) {
-        self.send(AppEvent::Message(Message::new(topic, payload, qos, retain)));
-    }
-
-    fn send(&self, event: AppEvent) {
-        if self.tx.send((self.generation, event)).is_ok() {
-            self.ctx.request_repaint();
+    pub fn message(&self, topic: String, payload: Box<[u8]>, qos: u8, retain: bool) {
+        let wake = {
+            let mut inbox = self.inbox.lock().expect("inbox");
+            if inbox.generation != self.generation {
+                return;
+            }
+            if inbox.messages.len() >= MAX_PENDING {
+                inbox.dropped += 1;
+                return;
+            }
+            inbox.messages.push(Incoming { topic, payload, qos, retain, time_ms: now_ms() });
+            inbox.messages.len() == 1
+        };
+        if wake {
+            (self.waker)(Wake::Soon);
         }
     }
 }
@@ -76,31 +106,35 @@ struct Session {
 
 pub struct Backend {
     runtime: tokio::runtime::Runtime,
-    tx: mpsc::Sender<(u64, AppEvent)>,
-    ctx: egui::Context,
-    generation: u64,
+    inbox: SharedInbox,
+    waker: Waker,
     session: Option<Session>,
 }
 
 impl Backend {
-    pub fn new(ctx: egui::Context) -> (Self, mpsc::Receiver<(u64, AppEvent)>) {
+    pub fn new(waker: Waker) -> (Self, SharedInbox) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let (tx, rx) = mpsc::channel();
-        (Self { runtime, tx, ctx, generation: 0, session: None }, rx)
+        let inbox = SharedInbox::default();
+        (Self { runtime, inbox: inbox.clone(), waker, session: None }, inbox)
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation
+    /// Starts a new generation: pending data of older connections is discarded.
+    fn next_generation(&self) -> u64 {
+        let mut inbox = self.inbox.lock().expect("inbox");
+        inbox.generation += 1;
+        inbox.messages = Vec::new();
+        inbox.status = None;
+        inbox.dropped = 0;
+        inbox.generation
     }
 
     pub fn connect(&mut self, profile: &Profile) {
         self.disconnect();
-        self.generation += 1;
-        let sink = Sink { generation: self.generation, tx: self.tx.clone(), ctx: self.ctx.clone() };
+        let sink = Sink { generation: self.next_generation(), inbox: self.inbox.clone(), waker: self.waker.clone() };
         let (commands, rx) = tmpsc::unbounded_channel();
         let profile = profile.clone();
         let task = if profile.is_mock() {
@@ -122,7 +156,7 @@ impl Backend {
                 task.abort();
             });
         }
-        self.generation += 1;
+        self.next_generation();
     }
 
     pub fn publish(&self, topic: String, payload: Vec<u8>, qos: u8, retain: bool) -> bool {
@@ -172,13 +206,17 @@ async fn run(profile: Profile, mut commands: tmpsc::UnboundedReceiver<Command>, 
             Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
                 sink.status(Status::Connected);
                 // Clean session: subscriptions must be renewed after every (re)connect.
-                // QoS 2 so messages arrive with the QoS they were published with.
+                // Delivered QoS is min(published, subscribed): 0 is cheapest,
+                // higher values show the publisher's QoS but cost acks per message.
                 for f in &filters {
-                    let _ = client.try_subscribe(f.as_str(), QoS::ExactlyOnce);
+                    let _ = client.try_subscribe(f.as_str(), to_qos(profile.qos));
                 }
             }
             Ok(rumqttc::Event::Incoming(Packet::Publish(p))) => {
-                sink.message(p.topic.clone(), p.payload.to_vec(), p.qos as u8, p.retain);
+                // Copy the payload: a `Bytes` slice would keep the whole network
+                // read buffer alive for as long as the message sits in history.
+                let payload: Box<[u8]> = p.payload[..].into();
+                sink.message(p.topic, payload, p.qos as u8, p.retain);
             }
             Ok(rumqttc::Event::Outgoing(Outgoing::Disconnect)) => break,
             Ok(_) => {}

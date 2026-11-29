@@ -8,20 +8,55 @@ pub enum View {
     Hex,
 }
 
+/// Display limits: laying out megabytes of text every frame would stall the UI.
+const MAX_TEXT: usize = 256 * 1024;
+const MAX_HEX: usize = 16 * 1024;
+const MAX_JSON: usize = 4 * 1024 * 1024;
+
 pub fn render(payload: &[u8], view: View) -> String {
-    match view {
-        View::Hex => hex_dump(payload),
-        View::Text => String::from_utf8_lossy(payload).into_owned(),
-        View::Json => pretty_json(payload)
-            .unwrap_or_else(|| format!("(kein gültiges JSON)\n\n{}", String::from_utf8_lossy(payload))),
-        View::Auto => match std::str::from_utf8(payload) {
-            Ok(s) => pretty_json(payload).unwrap_or_else(|| s.to_owned()),
-            Err(_) => hex_dump(payload),
-        },
+    let hex = match view {
+        View::Hex => true,
+        View::Auto => std::str::from_utf8(payload).is_err(),
+        _ => false,
+    };
+    let mut out = if hex {
+        hex_dump(&payload[..payload.len().min(MAX_HEX)])
+    } else if matches!(view, View::Text) {
+        text(payload)
+    } else {
+        match pretty_json(payload) {
+            Some(json) => json,
+            None if view == View::Json => format!("(kein gültiges JSON)\n\n{}", text(payload)),
+            None => text(payload),
+        }
+    };
+    let cut = if hex {
+        payload.len() > MAX_HEX
+    } else if out.len() > MAX_TEXT {
+        let mut end = MAX_TEXT;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push('\n');
+        true
+    } else {
+        false
+    };
+    if cut {
+        out.push_str(&format!("… gekürzt, Nachricht hat {} Bytes", payload.len()));
     }
+    out
+}
+
+fn text(payload: &[u8]) -> String {
+    String::from_utf8_lossy(&payload[..payload.len().min(MAX_TEXT + 4)]).into_owned()
 }
 
 fn pretty_json(payload: &[u8]) -> Option<String> {
+    if payload.len() > MAX_JSON {
+        return None;
+    }
     let s = std::str::from_utf8(payload).ok()?.trim_start();
     if !(s.starts_with('{') || s.starts_with('[')) {
         return None;
@@ -66,19 +101,35 @@ pub fn preview(bytes: &[u8], max: usize) -> String {
     if bytes.is_empty() {
         return "(leer)".into();
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => {
-            let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
-            if line.chars().count() <= max {
-                line
-            } else {
-                let mut t: String = line.chars().take(max).collect();
-                t.push('…');
-                t
-            }
+    // Only look at the start: previews are built for every visible row.
+    let head = &bytes[..bytes.len().min(max * 4 + 64)];
+    let s = match std::str::from_utf8(head) {
+        Ok(s) => s,
+        Err(e) if head.len() < bytes.len() && e.error_len().is_none() => {
+            std::str::from_utf8(&head[..e.valid_up_to()]).unwrap_or_default()
         }
-        Err(_) => format!("<{} Bytes binär>", bytes.len()),
+        Err(_) => return format!("<{} Bytes binär>", bytes.len()),
+    };
+    let mut out = String::with_capacity(max + 4);
+    let mut chars = 0;
+    for word in s.split_whitespace() {
+        if chars > 0 {
+            out.push(' ');
+            chars += 1;
+        }
+        for c in word.chars() {
+            if chars >= max {
+                out.push('…');
+                return out;
+            }
+            out.push(c);
+            chars += 1;
+        }
     }
+    if head.len() < bytes.len() {
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -103,6 +154,15 @@ mod tests {
         assert_eq!(preview(b"a\n  b", 10), "a b");
         assert_eq!(preview(b"abcdefghijkl", 5), "abcde…");
         assert_eq!(preview(&[0xff, 0xfe], 5), "<2 Bytes binär>");
+    }
+
+    #[test]
+    fn large_payloads_are_cut() {
+        let big = vec![b'a'; 1 << 20];
+        let out = render(&big, View::Text);
+        assert!(out.len() < 300 * 1024 && out.ends_with("1048576 Bytes"));
+        let out = render(&vec![0xffu8; 1 << 20], View::Auto);
+        assert!(out.len() < 100 * 1024 && out.ends_with("1048576 Bytes"));
     }
 
     #[test]
