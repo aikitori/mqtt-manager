@@ -8,13 +8,13 @@ use chrono::Local;
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::config::Profile;
-use crate::mqtt::{topic_matches, Command, Sink, Status};
+use crate::config::{Profile, Protocol};
+use crate::mqtt::{topic_matches, Command, Props, Sink, Status};
 
 const RETAINED: &[(&str, &str)] = &[
     ("homeassistant/status", "online"),
     ("devices/esp-dht/availability", "online"),
-    ("devices/esp-dht/config", r#"{"name":"DHT Wohnzimmer","model":"ESP32","sw":"2024.10.1"}"#),
+    ("devices/esp-dht/config", r#"{"name":"DHT living room","model":"ESP32","sw":"2024.10.1"}"#),
     ("zigbee2mqtt/bridge/state", r#"{"state":"online"}"#),
     ("deep/a/b/c/d/e/f", "deeply nested"),
     ("$SYS/broker/version", "mock 1.0"),
@@ -22,9 +22,12 @@ const RETAINED: &[(&str, &str)] = &[
 
 pub async fn run(profile: Profile, mut commands: UnboundedReceiver<Command>, sink: Sink) {
     let filters = profile.filters();
-    let deliver = |topic: String, payload: Vec<u8>, qos: u8, retain: bool| {
+    let v5 = profile.protocol == Protocol::V5;
+    let deliver = |topic: String, payload: Vec<u8>, qos: u8, retain: bool, props: Option<Props>| {
         if filters.iter().any(|f| topic_matches(f, &topic)) {
-            sink.message(topic, payload.into_boxed_slice(), qos, retain);
+            // Like a broker: delivered QoS is min(published, subscribed); 3.1.1 has no properties.
+            let props = props.filter(|p| v5 && !p.is_empty()).map(Box::new);
+            sink.message(topic, payload.into_boxed_slice(), qos.min(profile.qos), retain, props);
         }
     };
     let stress = profile.host.trim().eq_ignore_ascii_case("mock-stress");
@@ -33,7 +36,7 @@ pub async fn run(profile: Profile, mut commands: UnboundedReceiver<Command>, sin
     tokio::time::sleep(Duration::from_millis(400)).await;
     sink.status(Status::Connected);
     for (topic, payload) in RETAINED {
-        deliver(topic.to_string(), payload.as_bytes().to_vec(), 1, true);
+        deliver(topic.to_string(), payload.as_bytes().to_vec(), 1, true, None);
     }
 
     let period = if stress { Duration::from_millis(10) } else { Duration::from_millis(500) };
@@ -45,17 +48,39 @@ pub async fn run(profile: Profile, mut commands: UnboundedReceiver<Command>, sin
             _ = tick.tick() => {
                 let batch = if stress { stress_traffic(n) } else { traffic(n) };
                 for (topic, payload, qos) in batch {
-                    deliver(topic, payload, qos, false);
+                    let props = sample_props(&topic, n);
+                    deliver(topic, payload, qos, false, props);
                 }
                 n += 1;
             }
             cmd = commands.recv() => match cmd {
-                Some(Command::Publish { topic, payload, qos, retain }) => deliver(topic, payload, qos, retain),
+                Some(Command::Publish { topic, payload, qos, retain, props }) => deliver(topic, payload, qos, retain, props),
                 None => break,
             },
         }
     }
     sink.status(Status::Disconnected);
+}
+
+/// MQTT 5 properties for some sample topics (dropped for 3.1.1 profiles).
+fn sample_props(topic: &str, n: u64) -> Option<Props> {
+    if topic.starts_with("zigbee2mqtt/") || topic.starts_with("tasmota/") {
+        Some(Props {
+            content_type: Some("application/json".into()),
+            message_expiry: Some(300),
+            user: vec![("source".into(), "mock".into()), ("tick".into(), n.to_string())],
+            ..Props::default()
+        })
+    } else if topic == "home/kitchen/light/state" {
+        Some(Props {
+            response_topic: Some("home/kitchen/light/set".into()),
+            correlation_data: Some(n.to_be_bytes().to_vec()),
+            payload_format_utf8: Some(true),
+            ..Props::default()
+        })
+    } else {
+        None
+    }
 }
 
 /// Deterministic pseudo-random value in [0, 1).

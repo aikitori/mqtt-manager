@@ -3,8 +3,8 @@
 
 pub mod config;
 pub mod i18n;
-pub mod monitor;
 pub mod mock;
+pub mod monitor;
 pub mod mqtt;
 pub mod payload;
 pub mod tree;

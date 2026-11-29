@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Key, RichText, Sense, Ui};
 
+use mqtt_manager::config::Protocol;
 use mqtt_manager::config::{Config, Profile};
 use mqtt_manager::monitor::{fmt, Monitor};
-use mqtt_manager::mqtt::{Status, Wake};
+use mqtt_manager::mqtt::{Props, Status, Wake};
 use mqtt_manager::payload::{self, View};
 use mqtt_manager::t;
 use mqtt_manager::tree::NodeId;
@@ -21,6 +22,39 @@ struct Sent {
     payload: String,
     qos: u8,
     retain: bool,
+    props: PropsForm,
+}
+
+/// MQTT 5 publish properties as edited in the form.
+#[derive(Clone, Default, PartialEq)]
+struct PropsForm {
+    content_type: String,
+    response_topic: String,
+    correlation: String,
+    expiry: u32,
+    /// One `key=value` per line.
+    user: String,
+}
+
+impl PropsForm {
+    fn to_props(&self) -> Option<Props> {
+        let some = |s: &str| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
+        let props = Props {
+            content_type: some(&self.content_type),
+            response_topic: some(&self.response_topic),
+            correlation_data: some(&self.correlation).map(String::into_bytes),
+            message_expiry: (self.expiry > 0).then_some(self.expiry),
+            user: self
+                .user
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                .filter(|(k, _)| !k.is_empty())
+                .collect(),
+            ..Props::default()
+        };
+        (!props.is_empty()).then_some(props)
+    }
 }
 
 /// Timings of the last frame, shown in the status bar.
@@ -58,6 +92,8 @@ pub struct App {
     pub_payload: String,
     pub_qos: u8,
     pub_retain: bool,
+    pub_props: PropsForm,
+    show_props: bool,
     sent: Vec<Sent>,
     show_profiles: bool,
     edit: usize,
@@ -105,6 +141,8 @@ impl App {
             pub_payload: String::new(),
             pub_qos: 0,
             pub_retain: false,
+            pub_props: PropsForm::default(),
+            show_props: false,
             sent: Vec::new(),
             show_profiles: false,
             edit: 0,
@@ -159,21 +197,29 @@ impl App {
 
     fn publish(&mut self) {
         let topic = self.pub_topic.trim().to_owned();
+        let props = if self.mon.protocol == Protocol::V5 { self.pub_props.to_props() } else { None };
         let sent = self.mon.publish(
             topic.clone(),
             self.pub_payload.clone().into_bytes(),
             self.pub_qos,
             self.pub_retain,
+            props,
         );
         if !sent {
             self.notice = Some(t!("publish.not_sent").into());
             return;
         }
         self.notice = None;
-        self.sent.retain(|s| !(s.topic == topic && s.payload == self.pub_payload));
+        self.sent.retain(|s| !(s.topic == topic && s.payload == self.pub_payload && s.props == self.pub_props));
         self.sent.insert(
             0,
-            Sent { topic, payload: self.pub_payload.clone(), qos: self.pub_qos, retain: self.pub_retain },
+            Sent {
+                topic,
+                payload: self.pub_payload.clone(),
+                qos: self.pub_qos,
+                retain: self.pub_retain,
+                props: self.pub_props.clone(),
+            },
         );
         self.sent.truncate(15);
     }
@@ -207,7 +253,7 @@ impl App {
             if active {
                 ui.label(RichText::new(&self.mon.connection).monospace().weak());
             }
-            if let Some(n) = &self.notice {
+            if let Some(n) = self.notice.as_ref().or(self.mon.notice.as_ref()) {
                 let warn = ui.visuals().warn_fg_color;
                 ui.label(RichText::new(n).color(warn));
             }
@@ -269,7 +315,8 @@ impl App {
         let filter = self.filter.trim();
         // In filter mode new messages on new topics can add rows; in tree mode
         // only structural changes (new nodes, expand/collapse) can.
-        let key = (self.mon.tree.structure, if filter.is_empty() { 0 } else { self.mon.tree.topics }, filter.to_owned());
+        let key =
+            (self.mon.tree.structure, if filter.is_empty() { 0 } else { self.mon.tree.topics }, filter.to_owned());
         if self.rows_key.as_ref() != Some(&key) {
             if filter.is_empty() {
                 self.mon.tree.visible_rows(&mut self.rows);
@@ -394,7 +441,8 @@ impl App {
                             ui.add_space(icon_w);
                         }
                     }
-                    let mut text = RichText::new(if label.is_empty() { t!("tree.empty_segment") } else { label.as_str() });
+                    let mut text =
+                        RichText::new(if label.is_empty() { t!("tree.empty_segment") } else { label.as_str() });
                     if has_messages {
                         text = text.strong();
                     }
@@ -432,9 +480,7 @@ impl App {
 
     fn details_panel(&mut self, ui: &mut Ui) {
         let Some(id) = self.selected else {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(t!("details.select")).weak())
-            });
+            ui.centered_and_justified(|ui| ui.label(RichText::new(t!("details.select")).weak()));
             return;
         };
         let path = self.mon.tree.node(id).path.to_string();
@@ -472,7 +518,12 @@ impl App {
         );
 
         ui.horizontal(|ui| {
-            for (v, name) in [(View::Auto, t!("view.auto")), (View::Text, t!("view.text")), (View::Json, t!("view.json")), (View::Hex, t!("view.hex"))] {
+            for (v, name) in [
+                (View::Auto, t!("view.auto")),
+                (View::Text, t!("view.text")),
+                (View::Json, t!("view.json")),
+                (View::Hex, t!("view.hex")),
+            ] {
                 ui.radio_value(&mut self.view, v, name);
             }
             ui.separator();
@@ -501,6 +552,21 @@ impl App {
             .small(),
         );
 
+        if let Some(props) = &msg.props {
+            egui::CollapsingHeader::new(RichText::new(t!("props.title")).small())
+                .id_salt("msg_props")
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::Grid::new("props_grid").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                        for (label, value) in fmt::props(props) {
+                            ui.label(RichText::new(label).small().weak());
+                            ui.label(RichText::new(value).monospace().small());
+                            ui.end_row();
+                        }
+                    });
+                });
+        }
+
         if self.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.view)) {
             self.rendered = Some((msg.seq, self.view, payload::render(&msg.payload, self.view)));
         }
@@ -515,7 +581,10 @@ impl App {
         ui.label(
             RichText::new(format!(
                 "{:>8}  {:<12}  {:>9}  Q R  {:>7}  Payload",
-                "seq", t!("history.time"), "Δ", t!("history.bytes")
+                "seq",
+                t!("history.time"),
+                "Δ",
+                t!("history.bytes")
             ))
             .monospace()
             .weak(),
@@ -523,32 +592,40 @@ impl App {
         let n = node.history.len();
         let row_h = ui.spacing().interact_size.y;
         let mut clicked = None;
-        egui::ScrollArea::vertical().id_salt("history").auto_shrink([false, false]).show_rows(ui, row_h, n, |ui, range| {
-            for i in range {
-                let idx = n - 1 - i; // newest first
-                let m = &node.history[idx];
-                let delta = if idx > 0 { fmt::delta(m.time_ms - node.history[idx - 1].time_ms) } else { String::new() };
-                let line = format!(
-                    "{:>8}  {:<12}  {:>9}  {} {}  {:>7}  {}",
-                    m.seq,
-                    fmt::time(m.time_ms, "%H:%M:%S%.3f"),
-                    delta,
-                    m.qos,
-                    if m.retain { "R" } else { "·" },
-                    m.payload.len(),
-                    payload::preview(&m.payload, 160)
-                );
-                if ui.selectable_label(m.seq == msg.seq, RichText::new(line).monospace()).clicked() {
-                    clicked = Some(m.seq);
+        egui::ScrollArea::vertical().id_salt("history").auto_shrink([false, false]).show_rows(
+            ui,
+            row_h,
+            n,
+            |ui, range| {
+                for i in range {
+                    let idx = n - 1 - i; // newest first
+                    let m = &node.history[idx];
+                    let delta =
+                        if idx > 0 { fmt::delta(m.time_ms - node.history[idx - 1].time_ms) } else { String::new() };
+                    let line = format!(
+                        "{:>8}  {:<12}  {:>9}  {} {}  {:>7}  {}",
+                        m.seq,
+                        fmt::time(m.time_ms, "%H:%M:%S%.3f"),
+                        delta,
+                        m.qos,
+                        if m.retain { "R" } else { "·" },
+                        m.payload.len(),
+                        payload::preview(&m.payload, 160)
+                    );
+                    if ui.selectable_label(m.seq == msg.seq, RichText::new(line).monospace()).clicked() {
+                        clicked = Some(m.seq);
+                    }
                 }
-            }
-        });
+            },
+        );
         if let Some(seq) = clicked {
             self.history_sel = Some(seq);
         }
     }
 
     fn send_panel(&mut self, ui: &mut Ui) {
+        // Consume Ctrl+Enter before the payload editor sees it as a newline.
+        let shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(t!("publish.title")).strong());
@@ -573,6 +650,9 @@ impl App {
                 }
             });
             ui.checkbox(&mut self.pub_retain, t!("publish.retain"));
+            if self.mon.protocol == Protocol::V5 {
+                ui.toggle_value(&mut self.show_props, t!("publish.props"));
+            }
             let topic = self.pub_topic.trim();
             let topic_ok = !topic.is_empty() && !topic.contains(['+', '#']);
             let can = topic_ok && self.mon.status == Status::Connected;
@@ -583,8 +663,10 @@ impl App {
             } else {
                 t!("publish.hint")
             };
-            let shortcut = ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
-            let resp = ui.add_enabled(can, egui::Button::new(t!("publish.title"))).on_hover_text(hint).on_disabled_hover_text(hint);
+            let resp = ui
+                .add_enabled(can, egui::Button::new(t!("publish.title")))
+                .on_hover_text(hint)
+                .on_disabled_hover_text(hint);
             if can && (resp.clicked() || shortcut) {
                 self.publish();
             }
@@ -615,99 +697,154 @@ impl App {
                     self.pub_payload = s.payload.clone();
                     self.pub_qos = s.qos;
                     self.pub_retain = s.retain;
+                    self.pub_props = s.props.clone();
                 }
             }
         });
+        if self.show_props && self.mon.protocol == Protocol::V5 {
+            let f = &mut self.pub_props;
+            egui::Grid::new("pub_props").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label(t!("props.content_type"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.content_type).hint_text("application/json").desired_width(180.0),
+                );
+                ui.label(t!("props.response_topic"));
+                ui.add(egui::TextEdit::singleline(&mut f.response_topic).desired_width(220.0));
+                ui.end_row();
+                ui.label(t!("props.correlation"));
+                ui.add(egui::TextEdit::singleline(&mut f.correlation).desired_width(180.0));
+                ui.label(t!("props.expiry"));
+                ui.add(egui::DragValue::new(&mut f.expiry).suffix(" s"));
+                ui.end_row();
+            });
+            ui.add(
+                egui::TextEdit::multiline(&mut f.user)
+                    .hint_text(t!("props.user_hint"))
+                    .code_editor()
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+        }
         ui.add_space(4.0);
     }
 
     fn profiles_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_profiles;
         let mut save = false;
-        egui::Window::new(t!("profiles.title"))
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (i, p) in self.config.profiles.iter().enumerate() {
-                        if ui.selectable_label(self.edit == i, p.name.as_str()).clicked() {
-                            self.edit = i;
-                        }
+        egui::Window::new(t!("profiles.title")).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (i, p) in self.config.profiles.iter().enumerate() {
+                    if ui.selectable_label(self.edit == i, p.name.as_str()).clicked() {
+                        self.edit = i;
                     }
-                    ui.separator();
-                    if ui.small_button(t!("action.new")).clicked() {
-                        self.config.profiles.push(Profile { name: t!("profiles.new_name").into(), ..Profile::default() });
-                        self.edit = self.config.profiles.len() - 1;
-                    }
-                    let can_delete = self.config.profiles.len() > 1;
-                    if ui.add_enabled(can_delete, egui::Button::new(t!("action.delete")).small()).clicked() {
-                        self.config.profiles.remove(self.edit);
-                        self.edit = self.edit.min(self.config.profiles.len() - 1);
-                        if self.config.selected >= self.config.profiles.len() {
-                            self.config.selected = self.config.profiles.len() - 1;
-                        }
-                    }
-                });
+                }
                 ui.separator();
-                self.edit = self.edit.min(self.config.profiles.len() - 1);
-                let p = &mut self.config.profiles[self.edit];
-                let field = 320.0;
-                egui::Grid::new("profile_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label(t!("profiles.name"));
-                    ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field));
-                    ui.end_row();
-                    ui.label(t!("profiles.host"));
-                    ui.add(egui::TextEdit::singleline(&mut p.host).hint_text(t!("profiles.host_hint")).desired_width(field));
-                    ui.end_row();
-                    ui.label(t!("profiles.port"));
-                    ui.add(egui::DragValue::new(&mut p.port));
-                    ui.end_row();
-                    ui.label(t!("profiles.tls"));
-                    ui.checkbox(&mut p.tls, t!("profiles.tls_hint"));
-                    ui.end_row();
-                    ui.label(t!("profiles.username"));
-                    ui.add(egui::TextEdit::singleline(&mut p.username).desired_width(field));
-                    ui.end_row();
-                    ui.label(t!("profiles.password"));
-                    ui.add(egui::TextEdit::singleline(&mut p.password).password(true).desired_width(field));
-                    ui.end_row();
-                    ui.label(t!("profiles.client_id"));
-                    ui.add(egui::TextEdit::singleline(&mut p.client_id).hint_text(t!("profiles.client_id_hint")).desired_width(field));
-                    ui.end_row();
-                    ui.label(t!("profiles.filter"));
-                    ui.add(egui::TextEdit::singleline(&mut p.topics).hint_text(t!("profiles.filter_hint")).desired_width(field));
-                    ui.end_row();
-                    ui.label(t!("profiles.sub_qos"));
-                    egui::ComboBox::from_id_salt("sub_qos").width(field).selected_text(p.qos.to_string()).show_ui(ui, |ui| {
+                if ui.small_button(t!("action.new")).clicked() {
+                    self.config.profiles.push(Profile { name: t!("profiles.new_name").into(), ..Profile::default() });
+                    self.edit = self.config.profiles.len() - 1;
+                }
+                let can_delete = self.config.profiles.len() > 1;
+                if ui.add_enabled(can_delete, egui::Button::new(t!("action.delete")).small()).clicked() {
+                    self.config.profiles.remove(self.edit);
+                    self.edit = self.edit.min(self.config.profiles.len() - 1);
+                    if self.config.selected >= self.config.profiles.len() {
+                        self.config.selected = self.config.profiles.len() - 1;
+                    }
+                }
+            });
+            ui.separator();
+            self.edit = self.edit.min(self.config.profiles.len() - 1);
+            let p = &mut self.config.profiles[self.edit];
+            let field = 320.0;
+            egui::Grid::new("profile_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(t!("profiles.name"));
+                ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field));
+                ui.end_row();
+                ui.label(t!("profiles.host"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.host).hint_text(t!("profiles.host_hint")).desired_width(field),
+                );
+                ui.end_row();
+                ui.label(t!("profiles.port"));
+                ui.add(egui::DragValue::new(&mut p.port));
+                ui.end_row();
+                ui.label(t!("profiles.protocol"));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut p.protocol, Protocol::V311, Protocol::V311.label());
+                    ui.radio_value(&mut p.protocol, Protocol::V5, Protocol::V5.label());
+                });
+                ui.end_row();
+                ui.label(t!("profiles.tls"));
+                ui.checkbox(&mut p.tls, t!("profiles.tls_hint"));
+                ui.end_row();
+                ui.label(t!("profiles.username"));
+                ui.add(egui::TextEdit::singleline(&mut p.username).desired_width(field));
+                ui.end_row();
+                ui.label(t!("profiles.password"));
+                ui.add(egui::TextEdit::singleline(&mut p.password).password(true).desired_width(field));
+                ui.end_row();
+                ui.label(t!("profiles.client_id"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.client_id)
+                        .hint_text(t!("profiles.client_id_hint"))
+                        .desired_width(field),
+                );
+                ui.end_row();
+                ui.label(t!("profiles.filter"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.topics)
+                        .hint_text(t!("profiles.filter_hint"))
+                        .desired_width(field),
+                );
+                ui.end_row();
+                ui.label(t!("profiles.sub_qos"));
+                egui::ComboBox::from_id_salt("sub_qos").width(field).selected_text(p.qos.to_string()).show_ui(
+                    ui,
+                    |ui| {
                         ui.selectable_value(&mut p.qos, 0, t!("profiles.qos0"));
                         ui.selectable_value(&mut p.qos, 1, t!("profiles.qos1"));
                         ui.selectable_value(&mut p.qos, 2, t!("profiles.qos2"));
-                    });
-                    ui.end_row();
-                });
-                ui.add_space(4.0);
-                ui.label(RichText::new(t!("profiles.mock_hint")).small().weak());
-                ui.label(RichText::new(t!("profiles.password_hint")).small().weak());
-                ui.separator();
-                egui::Grid::new("limits").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label(t!("profiles.history"));
-                    ui.add(egui::DragValue::new(&mut self.config.history_limit).speed(10).suffix(t!("profiles.history_unit")));
-                    ui.end_row();
-                    ui.label(t!("profiles.memory"));
-                    ui.add(egui::DragValue::new(&mut self.config.memory_mb).speed(8).suffix(" MiB"));
-                    ui.end_row();
-                });
-                ui.label(
-                    RichText::new(t!("profiles.memory_hint"))
-                        .small()
-                        .weak(),
+                    },
                 );
-                ui.add_space(4.0);
-                if ui.button(t!("action.save")).clicked() {
-                    save = true;
-                }
+                ui.end_row();
             });
+            ui.add_space(4.0);
+            ui.label(RichText::new(t!("profiles.mock_hint")).small().weak());
+            ui.label(RichText::new(t!("profiles.password_hint")).small().weak());
+            ui.separator();
+            egui::Grid::new("limits").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(t!("profiles.language"));
+                let current = if self.config.language == "auto" {
+                    t!("profiles.language_auto").to_owned()
+                } else {
+                    self.config.language.clone()
+                };
+                egui::ComboBox::from_id_salt("language")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.config.language, "auto".to_owned(), t!("profiles.language_auto"));
+                        for code in mqtt_manager::i18n::available() {
+                            ui.selectable_value(&mut self.config.language, code.to_owned(), code);
+                        }
+                    })
+                    .response
+                    .on_hover_text(t!("profiles.language_hint"));
+                ui.end_row();
+                ui.label(t!("profiles.history"));
+                ui.add(
+                    egui::DragValue::new(&mut self.config.history_limit).speed(10).suffix(t!("profiles.history_unit")),
+                );
+                ui.end_row();
+                ui.label(t!("profiles.memory"));
+                ui.add(egui::DragValue::new(&mut self.config.memory_mb).speed(8).suffix(" MiB"));
+                ui.end_row();
+            });
+            ui.label(RichText::new(t!("profiles.memory_hint")).small().weak());
+            ui.add_space(4.0);
+            if ui.button(t!("action.save")).clicked() {
+                save = true;
+            }
+        });
         if (save || (self.show_profiles && !open)) && self.screenshot.is_none() {
             self.save_config();
         }

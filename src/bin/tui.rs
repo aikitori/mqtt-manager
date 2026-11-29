@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mqtt_manager::config::{Config, Profile};
+use mqtt_manager::config::{Config, Profile, Protocol};
 use mqtt_manager::monitor::{fmt, Monitor};
 use mqtt_manager::mqtt::Status;
 use mqtt_manager::payload::{self, View};
@@ -100,6 +100,7 @@ fn parse_args(config: &mut Config) -> Result<Profile, String> {
     let mut port = None;
     let mut topics = Vec::new();
     let mut qos = None;
+    let mut protocol = None;
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or_else(|| t!("tui.arg_needs_value", arg = a));
         match a.as_str() {
@@ -115,6 +116,13 @@ fn parse_args(config: &mut Config) -> Result<Profile, String> {
             "-P" | "--port" => port = Some(value()?.parse::<u16>().map_err(|e| format!("--port: {e}"))?),
             "-t" | "--topic" => topics.push(value()?),
             "-u" | "--user" => adhoc.username = value()?,
+            "-V" | "--mqtt" => {
+                protocol = Some(match value()?.as_str() {
+                    "3" | "3.1.1" | "4" => Protocol::V311,
+                    "5" => Protocol::V5,
+                    other => return Err(t!("tui.bad_protocol", value = other)),
+                })
+            }
             "-q" | "--qos" => qos = Some(value()?.parse::<u8>().map_err(|e| format!("--qos: {e}"))?.min(2)),
             "--tls" => adhoc.tls = true,
             other => return Err(t!("tui.unknown_option", arg = other)),
@@ -148,6 +156,9 @@ fn parse_args(config: &mut Config) -> Result<Profile, String> {
     }
     if let Some(q) = qos {
         profile.qos = q;
+    }
+    if let Some(v) = protocol {
+        profile.protocol = v;
     }
     Ok(profile)
 }
@@ -232,7 +243,8 @@ impl Tui {
 
     fn refresh_rows(&mut self) {
         let filter = self.filter.trim();
-        let key = (self.mon.tree.structure, if filter.is_empty() { 0 } else { self.mon.tree.topics }, filter.to_owned());
+        let key =
+            (self.mon.tree.structure, if filter.is_empty() { 0 } else { self.mon.tree.topics }, filter.to_owned());
         if self.rows_key.as_ref() != Some(&key) {
             if filter.is_empty() {
                 self.mon.tree.visible_rows(&mut self.rows);
@@ -320,8 +332,13 @@ impl Tui {
             self.notice = Some(t!("publish.bad_topic").into());
         } else if self.mon.status != Status::Connected {
             self.notice = Some(t!("publish.not_connected").into());
-        } else if self.mon.publish(topic.clone(), self.form.payload.clone().into_bytes(), self.form.qos, self.form.retain)
-        {
+        } else if self.mon.publish(
+            topic.clone(),
+            self.form.payload.clone().into_bytes(),
+            self.form.qos,
+            self.form.retain,
+            None,
+        ) {
             self.notice = Some(t!("publish.sent", topic = topic, n = self.form.payload.len()));
         }
     }
@@ -501,6 +518,11 @@ impl Tui {
         }
     }
 
+    /// Rows the MQTT 5 properties of the shown message take in the info pane.
+    fn props_rows(&self) -> usize {
+        self.current_entry().and_then(|e| e.props.as_deref()).map_or(0, |p| fmt::props(p).len().min(8))
+    }
+
     fn current_entry(&self) -> Option<&mqtt_manager::tree::Entry> {
         let node = self.mon.tree.node(self.selected?);
         self.history_sel.and_then(|s| node.entry(s)).or_else(|| node.last())
@@ -512,8 +534,12 @@ impl Tui {
         let [top, main, bottom] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
         let [left, right] = Layout::horizontal([Constraint::Percentage(42), Constraint::Min(0)]).areas(main);
-        let [info, body, history] =
-            Layout::vertical([Constraint::Length(4), Constraint::Percentage(45), Constraint::Min(4)]).areas(right);
+        let [info, body, history] = Layout::vertical([
+            Constraint::Length(4 + self.props_rows() as u16),
+            Constraint::Percentage(45),
+            Constraint::Min(4),
+        ])
+        .areas(right);
 
         self.draw_top(f, top);
         self.draw_tree(f, left);
@@ -552,7 +578,7 @@ impl Tui {
         } else {
             spans.push(Span::styled(format!("  {}", t!("tui.connect_hint")), Style::new().fg(Color::DarkGray)));
         }
-        if let Some(n) = &self.notice {
+        if let Some(n) = self.notice.as_ref().or(self.mon.notice.as_ref()) {
             spans.push(Span::styled(format!("  {n}"), Style::new().fg(Color::Yellow)));
         }
         f.render_widget(Line::from(spans), area);
@@ -562,7 +588,14 @@ impl Tui {
         self.refresh_rows();
         let flat = self.flat();
         let title = if self.mode == Mode::Filter || flat {
-            format!(" {} ", t!("tree.filter_title", filter = format!("{}{}", self.filter, if self.mode == Mode::Filter { "▏" } else { "" }), n = self.rows.len()))
+            format!(
+                " {} ",
+                t!(
+                    "tree.filter_title",
+                    filter = format!("{}{}", self.filter, if self.mode == Mode::Filter { "▏" } else { "" }),
+                    n = self.rows.len()
+                )
+            )
         } else {
             format!(" {} ", t!("tree.title", n = self.mon.tree.topics))
         };
@@ -614,7 +647,10 @@ impl Tui {
             if fresh {
                 style = style.fg(Color::Green);
             }
-            spans.push(Span::styled(if label.is_empty() { t!("tree.empty_segment").to_string() } else { label.to_string() }, style));
+            spans.push(Span::styled(
+                if label.is_empty() { t!("tree.empty_segment").to_string() } else { label.to_string() },
+                style,
+            ));
             spans.push(Span::styled(format!(" {count}"), Style::new().fg(Color::DarkGray)));
             let mut line_style = Style::new();
             if self.selected == Some(id) {
@@ -698,7 +734,14 @@ impl Tui {
                 },
             ]),
         ];
-        let info_block = Block::bordered().border_style(dim).title(Span::styled(format!(" {path} "), Style::new().bold()));
+        let mut info_lines = info_lines;
+        if let Some(props) = &msg.props {
+            for (label, value) in fmt::props(props).into_iter().take(8) {
+                info_lines.push(Line::from(vec![Span::styled(format!("{label}: "), dim), Span::raw(value)]));
+            }
+        }
+        let info_block =
+            Block::bordered().border_style(dim).title(Span::styled(format!(" {path} "), Style::new().bold()));
         f.render_widget(Paragraph::new(info_lines).block(info_block), info);
 
         // Payload
@@ -730,7 +773,10 @@ impl Tui {
         }
         let mut lines = vec![Line::from(format!(
             "{:>8}  {:<12}  {:>9}  Q R  {:>7}  Payload",
-            "seq", t!("history.time"), "Δ", t!("history.bytes")
+            "seq",
+            t!("history.time"),
+            "Δ",
+            t!("history.bytes")
         ))
         .style(dim)];
         for i in self.history_offset..(self.history_offset + h).min(n) {
@@ -783,7 +829,8 @@ impl Tui {
                 ingest = format!("{:.2}", self.mon.ingest_time.as_secs_f64() * 1000.0)
             )
         );
-        let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(right.chars().count() as u16)]).areas(area);
+        let [l, r] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(right.chars().count() as u16)]).areas(area);
         f.render_widget(Line::from(left).style(Style::new().fg(Color::Gray).bg(Color::Indexed(235))), l);
         f.render_widget(Line::from(right).style(Style::new().fg(Color::DarkGray).bg(Color::Indexed(235))), r);
     }
@@ -791,26 +838,38 @@ impl Tui {
     fn draw_publish(&self, f: &mut Frame) {
         let area = centered(f.area(), 80, 14);
         f.render_widget(Clear, area);
-        let block = Block::bordered()
-            .border_style(Style::new().fg(Color::Cyan))
-            .title(format!(" {} ", t!("publish.dialog")));
+        let block =
+            Block::bordered().border_style(Style::new().fg(Color::Cyan)).title(format!(" {} ", t!("publish.dialog")));
         let inner = block.inner(area);
         f.render_widget(block, area);
         let fm = &self.form;
-        let mark = |i: usize| if fm.field == i { Style::new().fg(Color::Cyan).bold() } else { Style::new().fg(Color::DarkGray) };
+        let mark = |i: usize| {
+            if fm.field == i {
+                Style::new().fg(Color::Cyan).bold()
+            } else {
+                Style::new().fg(Color::DarkGray)
+            }
+        };
         let cursor = |i: usize| if fm.field == i { "▏" } else { "" };
         let [t, p, o] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(inner);
         f.render_widget(
-            Line::from(vec![Span::styled(format!("{:<9}", t!("publish.topic_label")), mark(0)), Span::raw(format!("{}{}", fm.topic, cursor(0)))]),
+            Line::from(vec![
+                Span::styled(format!("{:<9}", t!("publish.topic_label")), mark(0)),
+                Span::raw(format!("{}{}", fm.topic, cursor(0))),
+            ]),
             t,
         );
-        let payload = Paragraph::new(format!("{}{}", fm.payload, cursor(1)))
-            .wrap(Wrap { trim: false })
-            .block(Block::bordered().border_style(mark(1)).title(Span::styled(
-                format!(" {}{} ", t!("publish.payload_label", n = fm.payload.len()), payload::json_warning(&fm.payload).map(|w| format!(" · {w}")).unwrap_or_default()),
+        let payload = Paragraph::new(format!("{}{}", fm.payload, cursor(1))).wrap(Wrap { trim: false }).block(
+            Block::bordered().border_style(mark(1)).title(Span::styled(
+                format!(
+                    " {}{} ",
+                    t!("publish.payload_label", n = fm.payload.len()),
+                    payload::json_warning(&fm.payload).map(|w| format!(" · {w}")).unwrap_or_default()
+                ),
                 mark(1),
-            )));
+            )),
+        );
         f.render_widget(payload, p);
         f.render_widget(
             Line::from(vec![
@@ -831,9 +890,12 @@ fn draw_help(f: &mut Frame) {
     f.render_widget(Clear, area);
     let lines: Vec<Line> = KEYS
         .iter()
-        .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<20}"), Style::new().fg(Color::Cyan)), Span::raw(i18n::get(d))]))
+        .map(|(k, d)| {
+            Line::from(vec![Span::styled(format!(" {k:<20}"), Style::new().fg(Color::Cyan)), Span::raw(i18n::get(d))])
+        })
         .collect();
-    let block = Block::bordered().border_style(Style::new().fg(Color::Cyan)).title(format!(" {} ", t!("tui.keys_title")));
+    let block =
+        Block::bordered().border_style(Style::new().fg(Color::Cyan)).title(format!(" {} ", t!("tui.keys_title")));
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 

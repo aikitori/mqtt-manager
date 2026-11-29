@@ -12,9 +12,5 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
     };
-    eframe::run_native(
-        "MQTT Manager",
-        options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-    )
+    eframe::run_native("MQTT Manager", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }

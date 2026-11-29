@@ -16,6 +16,8 @@ use std::time::Instant;
 
 use ahash::AHashMap;
 
+use crate::mqtt::Props;
+
 pub type NodeId = u32;
 pub const ROOT: NodeId = 0;
 
@@ -27,11 +29,13 @@ pub struct Entry {
     pub seq: u64,
     pub qos: u8,
     pub retain: bool,
+    /// MQTT 5 properties, boxed so 3.1.1 messages pay only a pointer.
+    pub props: Option<Box<Props>>,
 }
 
 impl Entry {
     fn cost(&self) -> usize {
-        self.payload.len() + std::mem::size_of::<Entry>()
+        self.payload.len() + std::mem::size_of::<Entry>() + self.props.as_ref().map_or(0, |p| p.cost())
     }
 }
 
@@ -161,6 +165,7 @@ impl TopicTree {
         payload: Box<[u8]>,
         qos: u8,
         retain: bool,
+        props: Option<Box<Props>>,
         time_ms: i64,
         now: Instant,
         limit: usize,
@@ -170,7 +175,7 @@ impl TopicTree {
             None => self.create(topic),
         };
         self.messages += 1;
-        let entry = Entry { payload, time_ms, seq: self.messages, qos, retain };
+        let entry = Entry { payload, time_ms, seq: self.messages, qos, retain, props };
 
         let mut cur = id;
         loop {
@@ -379,6 +384,13 @@ impl TopicTree {
         }
     }
 
+    /// All topics with messages, in tree order.
+    pub fn topics_with_messages(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.matching("", &mut out);
+        out
+    }
+
     /// One-line preview of the last value, cached until the next message.
     pub fn preview(&mut self, id: NodeId, max: usize) -> &str {
         let n = &mut self.nodes[id as usize];
@@ -410,7 +422,7 @@ mod tests {
     use super::*;
 
     fn put(t: &mut TopicTree, topic: &str, payload: &str, limit: usize) {
-        t.insert(topic, payload.as_bytes().into(), 0, false, 0, Instant::now(), limit);
+        t.insert(topic, payload.as_bytes().into(), 0, false, None, 0, Instant::now(), limit);
     }
 
     fn paths(t: &TopicTree, ids: &[NodeId]) -> Vec<String> {
@@ -562,7 +574,7 @@ mod tests {
         let n = 2_000_000;
         for i in 0..n {
             let p = format!("{{\"v\":{i}}}").into_bytes().into_boxed_slice();
-            t.insert(&topics[i % topics.len()], p, 0, false, 0, now, 1000);
+            t.insert(&topics[i % topics.len()], p, 0, false, None, 0, now, 1000);
         }
         let dt = start.elapsed();
         println!("{n} inserts in {dt:?} = {:.0} msg/s, {} MB", n as f64 / dt.as_secs_f64(), t.bytes >> 20);

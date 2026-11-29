@@ -37,3 +37,6 @@ required-features = ["tui"]
 strip = true
 lto = "thin"
 
+[dev-dependencies]
+rumqttd = "0.19"
+

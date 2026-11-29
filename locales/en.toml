@@ -96,6 +96,20 @@ topic_label = "topic"
 payload_label = "payload {n} B"
 retain_label = "retain"
 space = "(Space)"
+props = "MQTT 5 properties"
+
+[props]
+title = "MQTT 5 properties"
+content_type = "Content type"
+response_topic = "Response topic"
+correlation = "Correlation data"
+expiry = "Message expiry"
+format = "Payload format"
+format_utf8 = "UTF-8"
+format_bytes = "bytes"
+user = "User properties"
+user_hint = "user properties, one key=value per line"
+subscription_ids = "Subscription ids"
 
 [copy]
 topic = "Topic copied"
@@ -108,6 +122,7 @@ name = "Name"
 host = "Host"
 host_hint = "broker.local, mock, mock-stress"
 port = "Port"
+protocol = "Protocol"
 tls = "TLS"
 tls_hint = "rustls with system certificates (usually port 8883)"
 username = "Username"
@@ -130,6 +145,11 @@ language = "Language"
 language_auto = "System"
 language_hint = "Applies after a restart."
 
+[mqtt]
+sub_rejected = "{n} subscription(s) rejected by the broker"
+server_disconnect = "Broker closed the connection: {reason}"
+refused = "Connection refused by the broker: {reason}. Not retrying."
+
 [config]
 not_saved = "Config not saved: {error}"
 no_dir = "no config directory found"
@@ -137,6 +157,7 @@ no_dir = "no config directory found"
 [tui]
 connect_hint = "c connect · n/N profile"
 keys_title = "Keys · any key closes"
+bad_protocol = "--mqtt must be 3 or 5, not {value}"
 arg_needs_value = "{arg} needs a value"
 unknown_option = "unknown option {arg}, see --help"
 profile_not_found = "profile \"{name}\" not found, available: {available}"
@@ -153,6 +174,7 @@ Options:
   -t, --topic FILTER   subscription filter, repeatable (default #)
   -u, --user NAME      username; password from MQTT_PASSWORD
   -q, --qos 0|1|2      subscription QoS (default 0)
+  -V, --mqtt 3|5       protocol version: 3 = MQTT 3.1.1, 5 = MQTT 5 (default from profile)
       --tls            TLS with system certificates
   -l, --lang CODE      UI language, e.g. en (default: config, then system)
   -h, --help           show this help

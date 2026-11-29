@@ -5,12 +5,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Protocol {
+    #[default]
+    #[serde(rename = "3.1.1")]
+    V311,
+    #[serde(rename = "5")]
+    V5,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::V311 => "MQTT 3.1.1",
+            Protocol::V5 => "MQTT 5",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Profile {
     pub name: String,
     pub host: String,
     pub port: u16,
+    pub protocol: Protocol,
     pub tls: bool,
     pub username: String,
     pub password: String,
@@ -28,6 +47,7 @@ impl Default for Profile {
             name: "Local".into(),
             host: "localhost".into(),
             port: 1883,
+            protocol: Protocol::V311,
             tls: false,
             username: String::new(),
             password: String::new(),

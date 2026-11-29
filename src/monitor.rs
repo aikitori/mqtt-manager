@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::config::Profile;
-use crate::mqtt::{now_ms, Backend, Incoming, SharedInbox, Status, Waker};
+use crate::config::{Profile, Protocol};
+use crate::mqtt::{now_ms, Backend, Incoming, Props, SharedInbox, Status, Waker};
 use crate::tree::{NodeId, TopicTree};
 
 /// Window for the per-topic rate.
@@ -54,6 +54,10 @@ pub struct Monitor {
     pub ingest_batch: usize,
     /// Human-readable description of the current connection.
     pub connection: String,
+    /// Latest non-fatal problem reported by the connection (cleared on connect).
+    pub notice: Option<String>,
+    /// Protocol of the current or last connection.
+    pub protocol: Protocol,
 }
 
 impl Monitor {
@@ -71,6 +75,8 @@ impl Monitor {
             ingest_time: Duration::ZERO,
             ingest_batch: 0,
             connection: String::new(),
+            notice: None,
+            protocol: Protocol::V311,
         }
     }
 
@@ -86,15 +92,18 @@ impl Monitor {
     pub fn connect(&mut self, profile: &Profile) {
         self.clear();
         self.dropped = 0;
+        self.notice = None;
+        self.protocol = profile.protocol;
         let filters = profile.filters().join(" ");
         self.connection = if profile.is_mock() {
-            format!("{} · Filter {filters}", profile.host.trim())
+            format!("{} · {} · filter {filters}", profile.host.trim(), profile.protocol.label())
         } else {
             format!(
-                "{}{}:{} · Sub-QoS {} · Filter {filters}",
+                "{}{}:{} · {} · sub QoS {} · filter {filters}",
                 if profile.tls { "mqtts://" } else { "mqtt://" },
                 profile.host.trim(),
                 profile.port,
+                profile.protocol.label(),
                 profile.qos,
             )
         };
@@ -107,8 +116,8 @@ impl Monitor {
         self.status = Status::Disconnected;
     }
 
-    pub fn publish(&self, topic: String, payload: Vec<u8>, qos: u8, retain: bool) -> bool {
-        self.backend.publish(topic, payload, qos, retain)
+    pub fn publish(&self, topic: String, payload: Vec<u8>, qos: u8, retain: bool, props: Option<Props>) -> bool {
+        self.backend.publish(topic, payload, qos, retain, props)
     }
 
     /// Moves everything the network side collected into the tree.
@@ -120,6 +129,9 @@ impl Monitor {
             let mut inbox = self.inbox.lock().expect("inbox");
             std::mem::swap(&mut inbox.messages, &mut batch);
             self.dropped = inbox.dropped;
+            if let Some(n) = inbox.notice.take() {
+                self.notice = Some(n);
+            }
             inbox.status.take()
         };
         if let Some(s) = status {
@@ -127,7 +139,7 @@ impl Monitor {
         }
         let n = batch.len();
         for m in batch.drain(..) {
-            self.tree.insert(&m.topic, m.payload, m.qos, m.retain, m.time_ms, start, self.history_limit);
+            self.tree.insert(&m.topic, m.payload, m.qos, m.retain, m.props, m.time_ms, start, self.history_limit);
         }
         // Give memory back after a burst instead of keeping the peak forever.
         if batch.capacity() > 65_536 && batch.capacity() > 4 * n {
@@ -163,9 +175,7 @@ pub mod fmt {
     use chrono::{DateTime, Local};
 
     pub fn time(ms: i64, fmt: &str) -> String {
-        DateTime::from_timestamp_millis(ms)
-            .map(|t| t.with_timezone(&Local).format(fmt).to_string())
-            .unwrap_or_default()
+        DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&Local).format(fmt).to_string()).unwrap_or_default()
     }
 
     pub fn bytes(b: usize) -> String {
@@ -182,6 +192,39 @@ pub mod fmt {
             m if m < 60_000 => format!("+{:.1} s", m as f64 / 1000.0),
             m => format!("+{:.0} min", m as f64 / 60_000.0),
         }
+    }
+
+    /// MQTT 5 properties as (label, value) rows for display.
+    pub fn props(p: &crate::mqtt::Props) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if let Some(v) = &p.content_type {
+            rows.push((crate::t!("props.content_type"), v.clone()));
+        }
+        if let Some(v) = &p.response_topic {
+            rows.push((crate::t!("props.response_topic"), v.clone()));
+        }
+        if let Some(v) = &p.correlation_data {
+            let text = match std::str::from_utf8(v) {
+                Ok(s) if s.chars().all(|c| !c.is_control()) => s.to_owned(),
+                _ => v.iter().map(|b| format!("{b:02x}")).collect(),
+            };
+            rows.push((crate::t!("props.correlation"), text));
+        }
+        if let Some(v) = p.message_expiry {
+            rows.push((crate::t!("props.expiry"), format!("{v} s")));
+        }
+        if let Some(utf8) = p.payload_format_utf8 {
+            let v = if utf8 { crate::t!("props.format_utf8") } else { crate::t!("props.format_bytes") };
+            rows.push((crate::t!("props.format"), v.to_owned()));
+        }
+        if !p.subscription_ids.is_empty() {
+            let ids: Vec<String> = p.subscription_ids.iter().map(usize::to_string).collect();
+            rows.push((crate::t!("props.subscription_ids"), ids.join(", ")));
+        }
+        for (k, v) in &p.user {
+            rows.push((crate::t!("props.user"), format!("{k} = {v}")));
+        }
+        rows
     }
 
     /// "JSON", "UTF-8" or "binary".
