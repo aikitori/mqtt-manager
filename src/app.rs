@@ -9,6 +9,7 @@ use mqtt_manager::config::{Config, Profile};
 use mqtt_manager::monitor::{fmt, Monitor};
 use mqtt_manager::mqtt::{Status, Wake};
 use mqtt_manager::payload::{self, View};
+use mqtt_manager::t;
 use mqtt_manager::tree::NodeId;
 
 /// How long a node stays highlighted after a new message.
@@ -47,6 +48,8 @@ pub struct App {
     rows_key: Option<(u64, usize, String)>,
     scroll_to: Option<usize>,
     selected: Option<NodeId>,
+    /// Serial of the selected node slot, to notice when the topic was evicted.
+    selected_serial: u32,
     /// Message picked in the history; None follows the newest message.
     history_sel: Option<u64>,
     view: View,
@@ -71,6 +74,7 @@ impl App {
             Wake::Soon => ctx.request_repaint_after(Duration::from_millis(30)),
         });
         let mut config = Config::load();
+        mqtt_manager::i18n::init(&config.language);
         let screenshot = std::env::var("MQTT_MANAGER_SCREENSHOT").ok().map(|path| Screenshot {
             path,
             select: std::env::var("MQTT_MANAGER_SELECT").ok(),
@@ -93,6 +97,7 @@ impl App {
             rows_key: None,
             scroll_to: None,
             selected: None,
+            selected_serial: 0,
             history_sel: None,
             view: View::Auto,
             rendered: None,
@@ -141,12 +146,13 @@ impl App {
         self.config.sanitize();
         self.mon.tree.budget = self.config.memory_mb << 20;
         self.mon.history_limit = self.config.history_limit;
-        self.notice = self.config.save().err().map(|e| format!("Konfiguration nicht gespeichert: {e}"));
+        self.notice = self.config.save().err().map(|e| t!("config.not_saved", error = e));
     }
 
     fn select(&mut self, id: NodeId) {
         if self.selected != Some(id) {
             self.selected = Some(id);
+            self.selected_serial = self.mon.tree.node(id).serial;
             self.history_sel = None;
         }
     }
@@ -160,7 +166,7 @@ impl App {
             self.pub_retain,
         );
         if !sent {
-            self.notice = Some("Nicht gesendet: keine Verbindung.".into());
+            self.notice = Some(t!("publish.not_sent").into());
             return;
         }
         self.notice = None;
@@ -184,18 +190,18 @@ impl App {
                 });
             });
             if active {
-                if ui.button("Trennen").clicked() {
+                if ui.button(t!("action.disconnect")).clicked() {
                     self.disconnect();
                 }
-            } else if ui.button("Verbinden").clicked() {
+            } else if ui.button(t!("action.connect")).clicked() {
                 self.connect();
             }
 
             let (text, color) = match &self.mon.status {
-                Status::Disconnected => ("getrennt".to_owned(), ui.visuals().weak_text_color()),
-                Status::Connecting => ("verbinde …".to_owned(), Color32::from_rgb(210, 160, 30)),
-                Status::Connected => ("verbunden".to_owned(), FRESH),
-                Status::Error(e) => (format!("Fehler: {e}"), ui.visuals().error_fg_color),
+                Status::Disconnected => (t!("status.disconnected").to_owned(), ui.visuals().weak_text_color()),
+                Status::Connecting => (t!("status.connecting").to_owned(), Color32::from_rgb(210, 160, 30)),
+                Status::Connected => (t!("status.connected").to_owned(), FRESH),
+                Status::Error(e) => (t!("status.error", error = e), ui.visuals().error_fg_color),
             };
             ui.label(RichText::new(text).color(color));
             if active {
@@ -207,11 +213,11 @@ impl App {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Profile …").clicked() {
+                if ui.button(t!("action.profiles")).clicked() {
                     self.edit = self.config.selected;
                     self.show_profiles = true;
                 }
-                if ui.button("Leeren").on_hover_text("Baum und Verlauf leeren").clicked() {
+                if ui.button(t!("action.clear")).on_hover_text(t!("action.clear_hint")).clicked() {
                     self.clear();
                 }
             });
@@ -222,23 +228,23 @@ impl App {
         ui.horizontal(|ui| {
             let t = &self.mon.tree;
             let mut parts = vec![
-                format!("{} Topics", t.topics),
-                format!("{} Knoten", t.node_count()),
-                format!("{} Nachrichten", t.messages),
-                format!("{:.0} msg/s", self.mon.rate()),
-                format!("Speicher {} / {}", fmt::bytes(t.bytes), fmt::bytes(t.budget)),
+                t!("bar.topics", n = t.topics),
+                t!("bar.nodes", n = t.node_count()),
+                t!("bar.messages", n = t.messages),
+                t!("bar.rate", rate = format!("{:.0}", self.mon.rate())),
+                t!("bar.memory", used = fmt::bytes(t.bytes), budget = fmt::bytes(t.budget)),
             ];
             if self.mon.dropped > 0 {
-                parts.push(format!("{} verworfen (UI zu langsam)", self.mon.dropped));
+                parts.push(t!("bar.dropped", n = self.mon.dropped));
             }
             ui.label(RichText::new(parts.join("  ·  ")).monospace().small());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "Frame {:.1} ms · Ingest {} msg in {:.2} ms",
-                        self.timings.frame.as_secs_f64() * 1000.0,
-                        self.mon.ingest_batch,
-                        self.mon.ingest_time.as_secs_f64() * 1000.0
+                    RichText::new(t!(
+                        "bar.timings",
+                        frame = format!("{:.1}", self.timings.frame.as_secs_f64() * 1000.0),
+                        n = self.mon.ingest_batch,
+                        ingest = format!("{:.2}", self.mon.ingest_time.as_secs_f64() * 1000.0)
                     ))
                     .monospace()
                     .small()
@@ -246,6 +252,17 @@ impl App {
                 );
             });
         });
+    }
+
+    /// Drops the selection when its topic was evicted (the slot may be reused).
+    fn check_selection(&mut self) {
+        if let Some(id) = self.selected {
+            if !self.mon.tree.valid(id, self.selected_serial) {
+                self.selected = None;
+                self.history_sel = None;
+                self.rendered = None;
+            }
+        }
     }
 
     fn refresh_rows(&mut self) {
@@ -316,13 +333,13 @@ impl App {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Topics filtern …")
+                    .hint_text(t!("tree.filter"))
                     .desired_width(ui.available_width() - 90.0),
             );
-            if ui.small_button("+").on_hover_text("Alle aufklappen").clicked() {
+            if ui.small_button("+").on_hover_text(t!("action.expand_all")).clicked() {
                 self.mon.tree.set_expanded_all(true);
             }
-            if ui.small_button("−").on_hover_text("Alle zuklappen").clicked() {
+            if ui.small_button("−").on_hover_text(t!("action.collapse_all")).clicked() {
                 self.mon.tree.set_expanded_all(false);
             }
         });
@@ -332,7 +349,7 @@ impl App {
         self.refresh_rows();
 
         if self.rows.is_empty() {
-            let text = if self.mon.tree.node_count() == 0 { "Noch keine Nachrichten." } else { "Kein Topic passt." };
+            let text = if self.mon.tree.node_count() == 0 { t!("tree.empty") } else { t!("tree.no_match") };
             ui.label(RichText::new(text).weak());
             return;
         }
@@ -377,7 +394,7 @@ impl App {
                             ui.add_space(icon_w);
                         }
                     }
-                    let mut text = RichText::new(if label.is_empty() { "(leer)" } else { label.as_str() });
+                    let mut text = RichText::new(if label.is_empty() { t!("tree.empty_segment") } else { label.as_str() });
                     if has_messages {
                         text = text.strong();
                     }
@@ -416,28 +433,24 @@ impl App {
     fn details_panel(&mut self, ui: &mut Ui) {
         let Some(id) = self.selected else {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Links ein Topic auswählen (Pfeiltasten gehen auch).").weak())
+                ui.label(RichText::new(t!("details.select")).weak())
             });
             return;
         };
         let path = self.mon.tree.node(id).path.to_string();
         ui.horizontal(|ui| {
             ui.heading(RichText::new(&path).monospace());
-            if ui.small_button("Kopieren").clicked() {
+            if ui.small_button(t!("action.copy")).clicked() {
                 ui.output_mut(|o| o.copied_text = path.clone());
             }
-            if ui.small_button("Zum Senden").on_hover_text("Topic ins Sendefeld übernehmen").clicked() {
+            if ui.small_button(t!("action.publish_here")).on_hover_text(t!("action.publish_here_hint")).clicked() {
                 self.pub_topic = path.clone();
             }
         });
 
         let node = self.mon.tree.node(id);
         let Some(newest) = node.last() else {
-            ui.label(format!(
-                "Keine eigenen Nachrichten · {} Nachrichten in {} direkten Unter-Topics",
-                node.total,
-                node.children.len()
-            ));
+            ui.label(t!("details.no_messages", total = node.total, children = node.children.len()));
             return;
         };
         let msg = self.history_sel.and_then(|s| node.entry(s)).unwrap_or(newest);
@@ -445,13 +458,13 @@ impl App {
         // Topic numbers
         let stats = self.mon.topic_stats(id);
         ui.label(
-            RichText::new(format!(
-                "{} empfangen · {} gespeichert ({} Payload) · {:.1} msg/s (10 s) · ältester {}",
-                node.count,
-                node.history.len(),
-                fmt::bytes(stats.payload_bytes),
-                stats.rate,
-                fmt::time(stats.oldest_ms.unwrap_or(0), "%H:%M:%S"),
+            RichText::new(t!(
+                "details.stats",
+                received = node.count,
+                stored = node.history.len(),
+                bytes = fmt::bytes(stats.payload_bytes),
+                rate = format!("{:.1}", stats.rate),
+                oldest = fmt::time(stats.oldest_ms.unwrap_or(0), "%H:%M:%S"),
             ))
             .monospace()
             .small()
@@ -459,12 +472,12 @@ impl App {
         );
 
         ui.horizontal(|ui| {
-            for (v, name) in [(View::Auto, "Auto"), (View::Text, "Text"), (View::Json, "JSON"), (View::Hex, "Hex")] {
+            for (v, name) in [(View::Auto, t!("view.auto")), (View::Text, t!("view.text")), (View::Json, t!("view.json")), (View::Hex, t!("view.hex"))] {
                 ui.radio_value(&mut self.view, v, name);
             }
             ui.separator();
             let live = self.history_sel.is_none();
-            if ui.selectable_label(live, "Live").on_hover_text("Immer die neueste Nachricht zeigen").clicked() {
+            if ui.selectable_label(live, t!("action.live")).on_hover_text(t!("action.live_hint")).clicked() {
                 self.history_sel = None;
             }
         });
@@ -480,7 +493,7 @@ impl App {
                 fmt::time(msg.time_ms, "%Y-%m-%d %H:%M:%S%.3f"),
                 delta,
                 msg.qos,
-                if msg.retain { "retain" } else { "no retain" },
+                if msg.retain { t!("details.retain") } else { t!("details.no_retain") },
                 msg.payload.len(),
                 kind,
             ))
@@ -502,7 +515,7 @@ impl App {
         ui.label(
             RichText::new(format!(
                 "{:>8}  {:<12}  {:>9}  Q R  {:>7}  Payload",
-                "seq", "Zeit", "Δ", "Bytes"
+                "seq", t!("history.time"), "Δ", t!("history.bytes")
             ))
             .monospace()
             .weak(),
@@ -538,17 +551,17 @@ impl App {
     fn send_panel(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Senden").strong());
+            ui.label(RichText::new(t!("publish.title")).strong());
             ui.add(
                 egui::TextEdit::singleline(&mut self.pub_topic)
-                    .hint_text("Topic, z. B. home/kitchen/light/set")
+                    .hint_text(t!("publish.topic_hint"))
                     .code_editor()
                     .desired_width(f32::INFINITY),
             );
         });
         ui.add(
             egui::TextEdit::multiline(&mut self.pub_payload)
-                .hint_text("Payload")
+                .hint_text(t!("publish.payload_hint"))
                 .code_editor()
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
@@ -559,19 +572,19 @@ impl App {
                     ui.selectable_value(&mut self.pub_qos, q, format!("QoS {q}"));
                 }
             });
-            ui.checkbox(&mut self.pub_retain, "Retain");
+            ui.checkbox(&mut self.pub_retain, t!("publish.retain"));
             let topic = self.pub_topic.trim();
             let topic_ok = !topic.is_empty() && !topic.contains(['+', '#']);
             let can = topic_ok && self.mon.status == Status::Connected;
             let hint = if !topic_ok {
-                "Topic fehlt oder enthält + / #"
+                t!("publish.bad_topic")
             } else if !can {
-                "Nicht verbunden"
+                t!("publish.not_connected")
             } else {
-                "Nachricht senden (Strg+Enter)"
+                t!("publish.hint")
             };
             let shortcut = ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
-            let resp = ui.add_enabled(can, egui::Button::new("Senden")).on_hover_text(hint).on_disabled_hover_text(hint);
+            let resp = ui.add_enabled(can, egui::Button::new(t!("publish.title"))).on_hover_text(hint).on_disabled_hover_text(hint);
             if can && (resp.clicked() || shortcut) {
                 self.publish();
             }
@@ -582,7 +595,7 @@ impl App {
             }
             if !self.sent.is_empty() {
                 let mut pick = None;
-                egui::ComboBox::from_id_salt("sent").selected_text("Zuletzt gesendet").show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("sent").selected_text(t!("publish.recent")).show_ui(ui, |ui| {
                     for (i, s) in self.sent.iter().enumerate() {
                         let label = format!(
                             "{}  Q{}{}  {}",
@@ -611,7 +624,7 @@ impl App {
     fn profiles_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_profiles;
         let mut save = false;
-        egui::Window::new("Verbindungsprofile")
+        egui::Window::new(t!("profiles.title"))
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -623,12 +636,12 @@ impl App {
                         }
                     }
                     ui.separator();
-                    if ui.small_button("Neu").clicked() {
-                        self.config.profiles.push(Profile { name: "Neues Profil".into(), ..Profile::default() });
+                    if ui.small_button(t!("action.new")).clicked() {
+                        self.config.profiles.push(Profile { name: t!("profiles.new_name").into(), ..Profile::default() });
                         self.edit = self.config.profiles.len() - 1;
                     }
                     let can_delete = self.config.profiles.len() > 1;
-                    if ui.add_enabled(can_delete, egui::Button::new("Löschen").small()).clicked() {
+                    if ui.add_enabled(can_delete, egui::Button::new(t!("action.delete")).small()).clicked() {
                         self.config.profiles.remove(self.edit);
                         self.edit = self.edit.min(self.config.profiles.len() - 1);
                         if self.config.selected >= self.config.profiles.len() {
@@ -641,57 +654,57 @@ impl App {
                 let p = &mut self.config.profiles[self.edit];
                 let field = 320.0;
                 egui::Grid::new("profile_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Name");
+                    ui.label(t!("profiles.name"));
                     ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field));
                     ui.end_row();
-                    ui.label("Host");
-                    ui.add(egui::TextEdit::singleline(&mut p.host).hint_text("broker.local, mock, mock-stress").desired_width(field));
+                    ui.label(t!("profiles.host"));
+                    ui.add(egui::TextEdit::singleline(&mut p.host).hint_text(t!("profiles.host_hint")).desired_width(field));
                     ui.end_row();
-                    ui.label("Port");
+                    ui.label(t!("profiles.port"));
                     ui.add(egui::DragValue::new(&mut p.port));
                     ui.end_row();
-                    ui.label("TLS");
-                    ui.checkbox(&mut p.tls, "rustls, System-Zertifikate (meist Port 8883)");
+                    ui.label(t!("profiles.tls"));
+                    ui.checkbox(&mut p.tls, t!("profiles.tls_hint"));
                     ui.end_row();
-                    ui.label("Benutzer");
+                    ui.label(t!("profiles.username"));
                     ui.add(egui::TextEdit::singleline(&mut p.username).desired_width(field));
                     ui.end_row();
-                    ui.label("Passwort");
+                    ui.label(t!("profiles.password"));
                     ui.add(egui::TextEdit::singleline(&mut p.password).password(true).desired_width(field));
                     ui.end_row();
-                    ui.label("Client-ID");
-                    ui.add(egui::TextEdit::singleline(&mut p.client_id).hint_text("leer = mqtt-manager-<zufall>").desired_width(field));
+                    ui.label(t!("profiles.client_id"));
+                    ui.add(egui::TextEdit::singleline(&mut p.client_id).hint_text(t!("profiles.client_id_hint")).desired_width(field));
                     ui.end_row();
-                    ui.label("Filter");
-                    ui.add(egui::TextEdit::singleline(&mut p.topics).hint_text("#  oder  home/#, zigbee2mqtt/+").desired_width(field));
+                    ui.label(t!("profiles.filter"));
+                    ui.add(egui::TextEdit::singleline(&mut p.topics).hint_text(t!("profiles.filter_hint")).desired_width(field));
                     ui.end_row();
-                    ui.label("Sub-QoS");
+                    ui.label(t!("profiles.sub_qos"));
                     egui::ComboBox::from_id_salt("sub_qos").width(field).selected_text(p.qos.to_string()).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut p.qos, 0, "0 – am schnellsten, QoS-Anzeige immer 0");
-                        ui.selectable_value(&mut p.qos, 1, "1 – zeigt QoS 0/1, ein PUBACK pro Nachricht");
-                        ui.selectable_value(&mut p.qos, 2, "2 – zeigt echte QoS, vier Pakete pro Nachricht");
+                        ui.selectable_value(&mut p.qos, 0, t!("profiles.qos0"));
+                        ui.selectable_value(&mut p.qos, 1, t!("profiles.qos1"));
+                        ui.selectable_value(&mut p.qos, 2, t!("profiles.qos2"));
                     });
                     ui.end_row();
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new("„mock“: Beispieldaten · „mock-stress“: ~20.000 msg/s auf 5.000 Topics").small().weak());
-                ui.label(RichText::new("Passwort steht im Klartext in config.toml. Gilt ab dem nächsten Verbinden.").small().weak());
+                ui.label(RichText::new(t!("profiles.mock_hint")).small().weak());
+                ui.label(RichText::new(t!("profiles.password_hint")).small().weak());
                 ui.separator();
                 egui::Grid::new("limits").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Verlauf je Topic");
-                    ui.add(egui::DragValue::new(&mut self.config.history_limit).speed(10).suffix(" Nachrichten"));
+                    ui.label(t!("profiles.history"));
+                    ui.add(egui::DragValue::new(&mut self.config.history_limit).speed(10).suffix(t!("profiles.history_unit")));
                     ui.end_row();
-                    ui.label("Speicher gesamt");
+                    ui.label(t!("profiles.memory"));
                     ui.add(egui::DragValue::new(&mut self.config.memory_mb).speed(8).suffix(" MiB"));
                     ui.end_row();
                 });
                 ui.label(
-                    RichText::new("Bei vollem Speicher fallen die ältesten Nachrichten aller Topics weg, der letzte Wert bleibt.")
+                    RichText::new(t!("profiles.memory_hint"))
                         .small()
                         .weak(),
                 );
                 ui.add_space(4.0);
-                if ui.button("Speichern").clicked() {
+                if ui.button(t!("action.save")).clicked() {
                     save = true;
                 }
             });
@@ -741,6 +754,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let start = Instant::now();
         self.mon.ingest();
+        self.check_selection();
         self.drive_screenshot(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);

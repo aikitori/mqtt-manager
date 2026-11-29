@@ -5,8 +5,11 @@
 //! history entry itself. Nodes are only created for new topics.
 //!
 //! Memory is bounded twice: per topic (`limit` entries) and globally (`budget`
-//! bytes, oldest entries across all topics are dropped first; the newest
-//! message of each topic is always kept).
+//! bytes, counting payloads, entries and nodes). Over budget, the oldest
+//! history entries across all topics go first; once only last values are
+//! left, the topics that have been quiet longest are removed entirely, so
+//! churning topic names (UUIDs, session ids) cannot grow memory without bound.
+//! Removed node slots are reused; `serial` tells a reused slot apart.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -48,6 +51,9 @@ pub struct Node {
     pub total: u64,
     pub touched: Option<Instant>,
     pub expanded: bool,
+    /// Changes when the slot is freed, so stale ids can be detected.
+    pub serial: u32,
+    alive: bool,
     preview: Option<String>,
 }
 
@@ -64,8 +70,15 @@ impl Node {
             total: 0,
             touched: None,
             expanded: false,
+            serial: 0,
+            alive: true,
             preview: None,
         }
+    }
+
+    /// Approximate heap and index cost of a node, counted against the budget.
+    fn cost(name: &str, path: &str) -> usize {
+        std::mem::size_of::<Node>() + name.len() + 2 * path.len() + 32
     }
 
     pub fn last(&self) -> Option<&Entry> {
@@ -85,6 +98,10 @@ pub struct TopicTree {
     /// (node, seq) of stored entries in arrival order, for global eviction.
     /// May hold stale pairs (evicted by the per-topic limit); compacted lazily.
     order: VecDeque<(NodeId, u64)>,
+    /// Entries that were a topic's last value when eviction reached them,
+    /// oldest first. Removing one removes its topic.
+    lasts: VecDeque<(NodeId, u64)>,
+    free: Vec<NodeId>,
     stored: usize,
     pub budget: usize,
     pub bytes: usize,
@@ -102,6 +119,8 @@ impl TopicTree {
             nodes: vec![root],
             index: AHashMap::new(),
             order: VecDeque::new(),
+            lasts: VecDeque::new(),
+            free: Vec::new(),
             stored: 0,
             budget,
             bytes: 0,
@@ -127,7 +146,12 @@ impl TopicTree {
     }
 
     pub fn node_count(&self) -> usize {
-        self.nodes.len() - 1
+        self.nodes.len() - 1 - self.free.len()
+    }
+
+    /// True if `id` still refers to the node it referred to when `serial` was read.
+    pub fn valid(&self, id: NodeId, serial: u32) -> bool {
+        self.nodes.get(id as usize).is_some_and(|n| n.alive && n.serial == serial)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -179,22 +203,92 @@ impl TopicTree {
             self.evict();
         }
         if self.order.len() > 2 * self.stored + 4096 {
-            let nodes = &self.nodes;
-            self.order.retain(|&(id, seq)| nodes[id as usize].history.front().is_some_and(|e| e.seq <= seq));
+            compact(&mut self.order, &self.nodes);
+        }
+        if self.lasts.len() > 2 * self.topics + 4096 {
+            compact(&mut self.lasts, &self.nodes);
         }
     }
 
     fn evict(&mut self) {
         while self.bytes > self.budget {
-            let Some((id, seq)) = self.order.pop_front() else { break };
-            let n = &mut self.nodes[id as usize];
-            // Keep the newest value of every topic.
-            if n.history.len() > 1 && n.history.front().is_some_and(|e| e.seq == seq) {
-                let old = n.history.pop_front().expect("non-empty");
-                self.bytes -= old.cost();
-                self.stored -= 1;
+            if let Some((id, seq)) = self.order.pop_front() {
+                let n = &self.nodes[id as usize];
+                if !n.history.front().is_some_and(|e| e.seq == seq) {
+                    continue; // already gone (per-topic limit or topic removed)
+                }
+                if n.history.len() > 1 {
+                    self.pop_entry(id);
+                } else {
+                    // Keep last values as long as older history can go instead.
+                    self.lasts.push_back((id, seq));
+                }
+            } else if let Some((id, seq)) = self.lasts.pop_front() {
+                let n = &self.nodes[id as usize];
+                if !n.history.front().is_some_and(|e| e.seq == seq) {
+                    continue;
+                }
+                if n.history.len() > 1 {
+                    self.pop_entry(id);
+                } else {
+                    self.remove_topic(id);
+                }
+            } else {
+                break;
             }
         }
+    }
+
+    fn pop_entry(&mut self, id: NodeId) {
+        let old = self.nodes[id as usize].history.pop_front().expect("non-empty");
+        self.bytes -= old.cost();
+        self.stored -= 1;
+    }
+
+    /// Drops a topic's messages; the node and now-empty ancestors are freed.
+    fn remove_topic(&mut self, id: NodeId) {
+        let n = &mut self.nodes[id as usize];
+        let history = std::mem::take(&mut n.history);
+        n.preview = None;
+        if n.count > 0 {
+            n.count = 0;
+            self.topics -= 1;
+        }
+        for e in &history {
+            self.bytes -= e.cost();
+            self.stored -= 1;
+        }
+        let mut cur = id;
+        while cur != ROOT {
+            let n = &self.nodes[cur as usize];
+            if !n.children.is_empty() || n.count > 0 {
+                break;
+            }
+            let parent = n.parent;
+            self.unlink(cur);
+            cur = parent;
+        }
+        self.structure += 1;
+    }
+
+    fn unlink(&mut self, id: NodeId) {
+        let parent = self.nodes[id as usize].parent;
+        let pos = {
+            let nodes = &self.nodes;
+            let name = &*nodes[id as usize].name;
+            nodes[parent as usize].children.binary_search_by(|&c| (*nodes[c as usize].name).cmp(name))
+        };
+        if let Ok(pos) = pos {
+            self.nodes[parent as usize].children.remove(pos);
+        }
+        let n = &mut self.nodes[id as usize];
+        self.index.remove(&*n.path);
+        self.bytes -= Node::cost(&n.name, &n.path);
+        let serial = n.serial.wrapping_add(1);
+        *n = Node::new("", "", ROOT, 0);
+        n.serial = serial;
+        n.alive = false;
+        self.free.push(id);
     }
 
     fn create(&mut self, topic: &str) -> NodeId {
@@ -213,9 +307,20 @@ impl TopicTree {
     }
 
     fn add_child(&mut self, parent: NodeId, name: &str, path: &str) -> NodeId {
-        let id = self.nodes.len() as NodeId;
         let depth = self.nodes[parent as usize].depth + 1;
-        self.nodes.push(Node::new(name, path, parent, depth));
+        let mut node = Node::new(name, path, parent, depth);
+        let id = match self.free.pop() {
+            Some(id) => {
+                node.serial = self.nodes[id as usize].serial;
+                self.nodes[id as usize] = node;
+                id
+            }
+            None => {
+                self.nodes.push(node);
+                (self.nodes.len() - 1) as NodeId
+            }
+        };
+        self.bytes += Node::cost(name, path);
         let nodes = &self.nodes;
         let siblings = &nodes[parent as usize].children;
         let pos = siblings.binary_search_by(|&c| (*nodes[c as usize].name).cmp(name)).unwrap_or_else(|p| p);
@@ -284,6 +389,17 @@ impl TopicTree {
     }
 }
 
+/// Drops stale (node, seq) pairs and gives back memory after bursts.
+fn compact(queue: &mut VecDeque<(NodeId, u64)>, nodes: &[Node]) {
+    queue.retain(|&(id, seq)| {
+        let n = &nodes[id as usize];
+        n.alive && n.history.front().is_some_and(|e| e.seq <= seq) && n.history.back().is_some_and(|e| e.seq >= seq)
+    });
+    if queue.capacity() > 4 * queue.len() + 1024 {
+        queue.shrink_to(2 * queue.len() + 1024);
+    }
+}
+
 fn contains_ignore_case(hay: &str, needle: &str) -> bool {
     let (h, n) = (hay.as_bytes(), needle.as_bytes());
     n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
@@ -349,22 +465,71 @@ mod tests {
         assert_eq!(x.history.len(), 10);
         assert_eq!(&*x.history.front().unwrap().payload, b"15");
         assert_eq!(x.count, 25);
-        assert_eq!(t.bytes, x.history.iter().map(Entry::cost).sum::<usize>());
+        assert_eq!(t.bytes, real_bytes(&t));
+    }
+
+    /// Recomputes the accounted bytes from scratch.
+    fn real_bytes(t: &TopicTree) -> usize {
+        t.nodes
+            .iter()
+            .skip(1)
+            .filter(|n| n.alive)
+            .map(|n| Node::cost(&n.name, &n.path) + n.history.iter().map(Entry::cost).sum::<usize>())
+            .sum()
     }
 
     #[test]
     fn global_budget_keeps_last_values() {
         let per = 1000 + std::mem::size_of::<Entry>();
-        let mut t = TopicTree::new(per * 50);
+        let budget = per * 50 + 30 * Node::cost("t/xx", "t/xx");
+        let mut t = TopicTree::new(budget);
         let big = "x".repeat(1000);
         for i in 0..200 {
             put(&mut t, &format!("t/{}", i % 20), &big, 1000);
         }
-        assert!(t.bytes <= per * 50);
+        assert!(t.bytes <= budget);
         for i in 0..20 {
             assert!(!t.node(t.get(&format!("t/{i}")).unwrap()).history.is_empty());
         }
-        assert_eq!(t.bytes, t.stored * per);
+        assert_eq!(t.bytes, real_bytes(&t));
+    }
+
+    /// Long run with ever new topic names: memory and node count stay bounded,
+    /// node slots get reused, the accounting stays exact.
+    #[test]
+    fn churning_topics_stay_bounded() {
+        let budget = 2 << 20;
+        let mut t = TopicTree::new(budget);
+        for i in 0..300_000u64 {
+            put(&mut t, &format!("sessions/{:x}/state", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)), "online", 100);
+            put(&mut t, "fixed/heartbeat", &i.to_string(), 100);
+        }
+        assert!(t.bytes <= budget, "{} > {budget}", t.bytes);
+        assert_eq!(t.bytes, real_bytes(&t));
+        assert!(t.nodes.len() < 40_000, "{} slots", t.nodes.len());
+        assert!(t.order.len() <= 2 * t.stored + 4096);
+        assert!(t.lasts.len() <= 2 * t.topics + 4096);
+        // The busy topic survives, the index matches the live nodes.
+        assert!(t.get("fixed/heartbeat").is_some());
+        assert_eq!(t.index.len(), t.node_count());
+        let mut rows = Vec::new();
+        t.set_expanded_all(true);
+        t.visible_rows(&mut rows);
+        assert_eq!(rows.len(), t.node_count());
+    }
+
+    #[test]
+    fn stale_ids_are_detected() {
+        let per = Node::cost("a", "a") + std::mem::size_of::<Entry>() + 1;
+        let mut t = TopicTree::new(per * 3);
+        put(&mut t, "a", "1", 10);
+        let a = t.get("a").unwrap();
+        let serial = t.node(a).serial;
+        for i in 0..10 {
+            put(&mut t, &format!("n{i}"), "1", 10);
+        }
+        assert!(t.get("a").is_none());
+        assert!(!t.valid(a, serial));
     }
 
     #[test]

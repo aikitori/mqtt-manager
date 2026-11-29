@@ -25,7 +25,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
-            name: "Lokal".into(),
+            name: "Local".into(),
             host: "localhost".into(),
             port: 1883,
             tls: false,
@@ -40,11 +40,11 @@ impl Default for Profile {
 
 impl Profile {
     pub fn mock() -> Self {
-        Self { name: "Demo (Mock)".into(), host: "mock".into(), ..Self::default() }
+        Self { name: "Demo (mock)".into(), host: "mock".into(), ..Self::default() }
     }
 
     pub fn stress() -> Self {
-        Self { name: "Stresstest (Mock)".into(), host: "mock-stress".into(), ..Self::default() }
+        Self { name: "Stress test (mock)".into(), host: "mock-stress".into(), ..Self::default() }
     }
 
     /// Host "mock" or "mock-stress" runs the built-in fake broker instead of a network connection.
@@ -85,6 +85,8 @@ pub struct Config {
     pub history_limit: usize,
     /// Memory for all stored messages, in MiB.
     pub memory_mb: usize,
+    /// UI language code from locales/, or "auto" for the system language.
+    pub language: String,
     pub profiles: Vec<Profile>,
 }
 
@@ -94,6 +96,7 @@ impl Default for Config {
             selected: 0,
             history_limit: 1000,
             memory_mb: 512,
+            language: "auto".into(),
             profiles: vec![Profile::mock(), Profile::stress(), Profile::default()],
         }
     }
@@ -126,7 +129,7 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = path().ok_or("kein Konfigurationsverzeichnis gefunden")?;
+        let path = path().ok_or(crate::t!("config.no_dir"))?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }

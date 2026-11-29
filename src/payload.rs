@@ -26,7 +26,7 @@ pub fn render(payload: &[u8], view: View) -> String {
     } else {
         match pretty_json(payload) {
             Some(json) => json,
-            None if view == View::Json => format!("(kein gültiges JSON)\n\n{}", text(payload)),
+            None if view == View::Json => format!("{}\n\n{}", crate::t!("payload.not_json"), text(payload)),
             None => text(payload),
         }
     };
@@ -44,7 +44,7 @@ pub fn render(payload: &[u8], view: View) -> String {
         false
     };
     if cut {
-        out.push_str(&format!("… gekürzt, Nachricht hat {} Bytes", payload.len()));
+        out.push_str(&crate::t!("payload.truncated", n = payload.len()));
     }
     out
 }
@@ -69,7 +69,7 @@ fn pretty_json(payload: &[u8]) -> Option<String> {
 pub fn json_warning(text: &str) -> Option<&'static str> {
     let t = text.trim_start();
     if (t.starts_with('{') || t.starts_with('[')) && serde_json::from_str::<serde_json::Value>(t).is_err() {
-        Some("JSON ungültig")
+        Some(crate::t!("payload.invalid_json"))
     } else {
         None
     }
@@ -99,7 +99,7 @@ pub fn hex_dump(bytes: &[u8]) -> String {
 
 pub fn preview(bytes: &[u8], max: usize) -> String {
     if bytes.is_empty() {
-        return "(leer)".into();
+        return crate::t!("payload.empty").into();
     }
     // Only look at the start: previews are built for every visible row.
     let head = &bytes[..bytes.len().min(max * 4 + 64)];
@@ -108,7 +108,7 @@ pub fn preview(bytes: &[u8], max: usize) -> String {
         Err(e) if head.len() < bytes.len() && e.error_len().is_none() => {
             std::str::from_utf8(&head[..e.valid_up_to()]).unwrap_or_default()
         }
-        Err(_) => return format!("<{} Bytes binär>", bytes.len()),
+        Err(_) => return crate::t!("payload.binary", n = bytes.len()),
     };
     let mut out = String::with_capacity(max + 4);
     let mut chars = 0;
@@ -150,24 +150,24 @@ mod tests {
 
     #[test]
     fn previews() {
-        assert_eq!(preview(b"", 10), "(leer)");
+        assert_eq!(preview(b"", 10), "(empty)");
         assert_eq!(preview(b"a\n  b", 10), "a b");
         assert_eq!(preview(b"abcdefghijkl", 5), "abcde…");
-        assert_eq!(preview(&[0xff, 0xfe], 5), "<2 Bytes binär>");
+        assert_eq!(preview(&[0xff, 0xfe], 5), "<2 bytes binary>");
     }
 
     #[test]
     fn large_payloads_are_cut() {
         let big = vec![b'a'; 1 << 20];
         let out = render(&big, View::Text);
-        assert!(out.len() < 300 * 1024 && out.ends_with("1048576 Bytes"));
+        assert!(out.len() < 300 * 1024 && out.ends_with("1048576 bytes"));
         let out = render(&vec![0xffu8; 1 << 20], View::Auto);
-        assert!(out.len() < 100 * 1024 && out.ends_with("1048576 Bytes"));
+        assert!(out.len() < 100 * 1024 && out.ends_with("1048576 bytes"));
     }
 
     #[test]
     fn warnings() {
-        assert_eq!(json_warning("{\"a\":"), Some("JSON ungültig"));
+        assert_eq!(json_warning("{\"a\":"), Some("invalid JSON"));
         assert_eq!(json_warning("{\"a\":1}"), None);
         assert_eq!(json_warning("ON"), None);
     }

@@ -9,6 +9,7 @@ use mqtt_manager::monitor::{fmt, Monitor};
 use mqtt_manager::mqtt::Status;
 use mqtt_manager::payload::{self, View};
 use mqtt_manager::tree::NodeId;
+use mqtt_manager::{i18n, t};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -22,40 +23,23 @@ const FRAME: Duration = Duration::from_millis(50);
 const IDLE_REDRAW: Duration = Duration::from_millis(500);
 const FLASH: Duration = Duration::from_millis(1200);
 
-const USAGE: &str = "\
-mqtt-manager-tui – MQTT im Terminal
-
-Aufruf:
-  mqtt-manager-tui [Optionen]
-
-Optionen:
-  -p, --profile NAME   Profil aus config.toml (Name oder Host), z. B. mock, mock-stress
-  -H, --host HOST      Ad-hoc-Verbindung statt Profil
-  -P, --port PORT      Port (Standard 1883, mit --tls 8883)
-  -t, --topic FILTER   Abo-Filter, mehrfach möglich (Standard #)
-  -u, --user NAME      Benutzer; Passwort aus MQTT_PASSWORD
-  -q, --qos 0|1|2      Abo-QoS (Standard 0)
-      --tls            TLS mit System-Zertifikaten
-  -h, --help           Diese Hilfe
-
-Ohne Optionen wird das zuletzt gewählte Profil verbunden. Taste ? zeigt die Tastenbelegung.";
-
+/// Key bindings shown in the help popup: (keys, locale key of the description).
 const KEYS: &[(&str, &str)] = &[
-    ("↑↓ / j k", "bewegen im aktiven Bereich"),
-    ("← → / h l", "zuklappen / aufklappen, links: zum Eltern-Topic"),
-    ("Enter / Leertaste", "auf- und zuklappen"),
-    ("Tab / Shift+Tab", "Bereich wechseln: Topics, Verlauf, Payload"),
-    ("PgUp PgDn g G", "seitenweise, Anfang, Ende"),
-    ("/", "Topics filtern (Esc löscht den Filter)"),
-    ("+ / -", "alle auf- / zuklappen"),
-    ("v", "Ansicht: Auto, Text, JSON, Hex"),
-    ("L", "Live: immer die neueste Nachricht"),
-    ("p", "Senden (Topic vorbelegt)"),
-    ("y / Y", "Topic / Payload kopieren (OSC 52)"),
-    ("c", "verbinden / trennen"),
-    ("n / N", "nächstes / voriges Profil (getrennt)"),
-    ("x", "Baum und Verlauf leeren"),
-    ("q / Strg+C", "beenden"),
+    ("↑↓ / j k", "tui.keys.move"),
+    ("← → / h l", "tui.keys.fold"),
+    ("Enter / Space", "tui.keys.toggle"),
+    ("Tab / Shift+Tab", "tui.keys.pane"),
+    ("PgUp PgDn g G", "tui.keys.page"),
+    ("/", "tui.keys.filter"),
+    ("+ / -", "tui.keys.all"),
+    ("v", "tui.keys.view"),
+    ("L", "tui.keys.live"),
+    ("p", "tui.keys.publish"),
+    ("y / Y", "tui.keys.copy"),
+    ("c", "tui.keys.connect"),
+    ("n / N", "tui.keys.profile"),
+    ("x", "tui.keys.clear"),
+    ("q / Ctrl+C", "tui.keys.quit"),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -88,6 +72,8 @@ struct Tui {
     rows: Vec<NodeId>,
     rows_key: Option<(u64, usize, String)>,
     selected: Option<NodeId>,
+    /// Serial of the selected node slot, to notice when the topic was evicted.
+    selected_serial: u32,
     tree_offset: usize,
     history_sel: Option<u64>,
     history_offset: usize,
@@ -115,11 +101,14 @@ fn parse_args(config: &mut Config) -> Result<Profile, String> {
     let mut topics = Vec::new();
     let mut qos = None;
     while let Some(a) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{a} braucht einen Wert"));
+        let mut value = || args.next().ok_or_else(|| t!("tui.arg_needs_value", arg = a));
         match a.as_str() {
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{}", t!("tui.usage"));
                 std::process::exit(0);
+            }
+            "-l" | "--lang" => {
+                value()?;
             }
             "-p" | "--profile" => profile_name = Some(value()?),
             "-H" | "--host" => host = Some(value()?),
@@ -128,7 +117,7 @@ fn parse_args(config: &mut Config) -> Result<Profile, String> {
             "-u" | "--user" => adhoc.username = value()?,
             "-q" | "--qos" => qos = Some(value()?.parse::<u8>().map_err(|e| format!("--qos: {e}"))?.min(2)),
             "--tls" => adhoc.tls = true,
-            other => return Err(format!("unbekannte Option {other}, siehe --help")),
+            other => return Err(t!("tui.unknown_option", arg = other)),
         }
     }
     let mut profile = if let Some(h) = host {
@@ -144,7 +133,7 @@ fn parse_args(config: &mut Config) -> Result<Profile, String> {
                 .position(|p| p.name.eq_ignore_ascii_case(&name) || p.host.eq_ignore_ascii_case(&name))
                 .ok_or_else(|| {
                     let names: Vec<&str> = config.profiles.iter().map(|p| p.name.as_str()).collect();
-                    format!("Profil „{name}“ nicht gefunden. Vorhanden: {}", names.join(", "))
+                    t!("tui.profile_not_found", name = name, available = names.join(", "))
                 })?;
             config.selected = i;
         }
@@ -193,6 +182,7 @@ impl Tui {
             rows: Vec::new(),
             rows_key: None,
             selected: None,
+            selected_serial: 0,
             tree_offset: 0,
             history_sel: None,
             history_offset: 0,
@@ -222,9 +212,21 @@ impl Tui {
     fn select(&mut self, id: NodeId) {
         if self.selected != Some(id) {
             self.selected = Some(id);
+            self.selected_serial = self.mon.tree.node(id).serial;
             self.history_sel = None;
             self.history_offset = 0;
             self.payload_scroll = 0;
+        }
+    }
+
+    /// Drops the selection when its topic was evicted (the slot may be reused).
+    fn check_selection(&mut self) {
+        if let Some(id) = self.selected {
+            if !self.mon.tree.valid(id, self.selected_serial) {
+                self.selected = None;
+                self.history_sel = None;
+                self.rendered = None;
+            }
         }
     }
 
@@ -315,12 +317,12 @@ impl Tui {
     fn send(&mut self) {
         let topic = self.form.topic.trim().to_owned();
         if topic.is_empty() || topic.contains(['+', '#']) {
-            self.notice = Some("Topic fehlt oder enthält + / #".into());
+            self.notice = Some(t!("publish.bad_topic").into());
         } else if self.mon.status != Status::Connected {
-            self.notice = Some("Nicht verbunden".into());
+            self.notice = Some(t!("publish.not_connected").into());
         } else if self.mon.publish(topic.clone(), self.form.payload.clone().into_bytes(), self.form.qos, self.form.retain)
         {
-            self.notice = Some(format!("gesendet: {topic} ({} B)", self.form.payload.len()));
+            self.notice = Some(t!("publish.sent", topic = topic, n = self.form.payload.len()));
         }
     }
 
@@ -371,14 +373,14 @@ impl Tui {
             KeyCode::Char('y') => {
                 if let Some(id) = self.selected {
                     osc52(&self.mon.tree.node(id).path);
-                    self.notice = Some("Topic kopiert".into());
+                    self.notice = Some(t!("copy.topic").into());
                 }
             }
             KeyCode::Char('Y') => {
                 if let Some(e) = self.current_entry() {
                     let text = String::from_utf8_lossy(&e.payload).into_owned();
                     osc52(&text);
-                    self.notice = Some(format!("Payload kopiert ({} B)", text.len()));
+                    self.notice = Some(t!("copy.payload", n = text.len()));
                 }
             }
             KeyCode::Char('c') => {
@@ -535,10 +537,10 @@ impl Tui {
 
     fn draw_top(&self, f: &mut Frame, area: Rect) {
         let (status, color) = match &self.mon.status {
-            Status::Disconnected => ("getrennt".to_string(), Color::DarkGray),
-            Status::Connecting => ("verbinde …".to_string(), Color::Yellow),
-            Status::Connected => ("verbunden".to_string(), Color::Green),
-            Status::Error(e) => (format!("Fehler: {e}"), Color::Red),
+            Status::Disconnected => (t!("status.disconnected").to_string(), Color::DarkGray),
+            Status::Connecting => (t!("status.connecting").to_string(), Color::Yellow),
+            Status::Connected => (t!("status.connected").to_string(), Color::Green),
+            Status::Error(e) => (t!("status.error", error = e), Color::Red),
         };
         let mut spans = vec![
             Span::styled(format!(" {} ", self.profile.name), Style::new().bold().reversed()),
@@ -548,7 +550,7 @@ impl Tui {
         if self.mon.active() {
             spans.push(Span::styled(format!("  {}", self.mon.connection), Style::new().fg(Color::DarkGray)));
         } else {
-            spans.push(Span::styled("  c verbinden · n/N Profil", Style::new().fg(Color::DarkGray)));
+            spans.push(Span::styled(format!("  {}", t!("tui.connect_hint")), Style::new().fg(Color::DarkGray)));
         }
         if let Some(n) = &self.notice {
             spans.push(Span::styled(format!("  {n}"), Style::new().fg(Color::Yellow)));
@@ -560,9 +562,9 @@ impl Tui {
         self.refresh_rows();
         let flat = self.flat();
         let title = if self.mode == Mode::Filter || flat {
-            format!(" Filter: {}{} ({}) ", self.filter, if self.mode == Mode::Filter { "▏" } else { "" }, self.rows.len())
+            format!(" {} ", t!("tree.filter_title", filter = format!("{}{}", self.filter, if self.mode == Mode::Filter { "▏" } else { "" }), n = self.rows.len()))
         } else {
-            format!(" Topics ({}) ", self.mon.tree.topics)
+            format!(" {} ", t!("tree.title", n = self.mon.tree.topics))
         };
         let block = self.pane(title, Focus::Tree);
         let inner = block.inner(area);
@@ -570,7 +572,7 @@ impl Tui {
         let h = inner.height as usize;
         self.tree_height = h;
         if self.rows.is_empty() {
-            let text = if self.mon.tree.node_count() == 0 { "Noch keine Nachrichten." } else { "Kein Topic passt." };
+            let text = if self.mon.tree.node_count() == 0 { t!("tree.empty") } else { t!("tree.no_match") };
             f.render_widget(Paragraph::new(text).fg(Color::DarkGray), inner);
             return;
         }
@@ -612,7 +614,7 @@ impl Tui {
             if fresh {
                 style = style.fg(Color::Green);
             }
-            spans.push(Span::styled(if label.is_empty() { "(leer)".to_string() } else { label.to_string() }, style));
+            spans.push(Span::styled(if label.is_empty() { t!("tree.empty_segment").to_string() } else { label.to_string() }, style));
             spans.push(Span::styled(format!(" {count}"), Style::new().fg(Color::DarkGray)));
             let mut line_style = Style::new();
             if self.selected == Some(id) {
@@ -633,11 +635,11 @@ impl Tui {
 
     fn draw_details(&mut self, f: &mut Frame, info: Rect, body: Rect, history: Rect) {
         let Some(id) = self.selected else {
-            let block = self.pane(" Details ".into(), Focus::Payload);
+            let block = self.pane(format!(" {} ", t!("details.title")), Focus::Payload);
             let text = Text::from(vec![
-                Line::from("Links ein Topic wählen: ↑↓ und Enter, / filtert, ? zeigt alle Tasten."),
+                Line::from(t!("details.select_tui")),
                 Line::from(""),
-                Line::from(format!("Konfiguration: {} Profile", self.config.profiles.len())).fg(Color::DarkGray),
+                Line::from(t!("details.config", n = self.config.profiles.len())).fg(Color::DarkGray),
             ]);
             f.render_widget(Paragraph::new(text).block(block), info.union(body).union(history));
             return;
@@ -649,7 +651,7 @@ impl Tui {
         let Some(newest) = node.last() else {
             let block = Block::bordered().title(format!(" {path} "));
             let text = format!(
-                "Keine eigenen Nachrichten · {} Nachrichten in {} direkten Unter-Topics",
+                "No messages on this topic · {} messages in {} direct subtopics",
                 node.total,
                 node.children.len()
             );
@@ -663,10 +665,10 @@ impl Tui {
         let dim = Style::new().fg(Color::DarkGray);
         let info_lines = vec![
             Line::from(vec![
-                Span::raw(format!("{} empfangen", node.count)),
+                Span::raw(t!("details.received", n = node.count)),
                 Span::styled(
                     format!(
-                        " · {} gespeichert ({} Payload) · {:.1} msg/s (10 s) · ältester {}",
+                        " · {} stored ({} payload) · {:.1} msg/s (10 s) · oldest {}",
                         node.history.len(),
                         fmt::bytes(stats.payload_bytes),
                         stats.rate,
@@ -683,16 +685,16 @@ impl Tui {
                         "  Δ {}  QoS {}  {}  {} B  {}",
                         delta.unwrap_or_else(|| "–".into()),
                         msg.qos,
-                        if msg.retain { "retain" } else { "no retain" },
+                        if msg.retain { t!("details.retain") } else { t!("details.no_retain") },
                         msg.payload.len(),
                         fmt::kind(&msg.payload)
                     ),
                     dim,
                 ),
                 if self.history_sel.is_none() {
-                    Span::styled("  LIVE", Style::new().fg(Color::Green).bold())
+                    Span::styled(format!("  {}", t!("details.live_tag")), Style::new().fg(Color::Green).bold())
                 } else {
-                    Span::styled("  L = live", dim)
+                    Span::styled(format!("  {}", t!("details.live_key")), dim)
                 },
             ]),
         ];
@@ -704,17 +706,17 @@ impl Tui {
             self.rendered = Some((msg.seq, self.view, payload::render(&msg.payload, self.view)));
         }
         let view = match self.view {
-            View::Auto => "Auto",
-            View::Text => "Text",
-            View::Json => "JSON",
-            View::Hex => "Hex",
+            View::Auto => t!("view.auto"),
+            View::Text => t!("view.text"),
+            View::Json => t!("view.json"),
+            View::Hex => t!("view.hex"),
         };
         let text = self.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
-        let block = self.pane(format!(" Payload [{view}] · v wechselt "), Focus::Payload);
+        let block = self.pane(format!(" {} ", t!("view.title", view = view)), Focus::Payload);
         f.render_widget(Paragraph::new(text).block(block).scroll((self.payload_scroll, 0)), body);
 
         // History, newest first, only the visible slice.
-        let block = self.pane(format!(" Verlauf ({}) ", node.history.len()), Focus::History);
+        let block = self.pane(format!(" {} ", t!("history.title", n = node.history.len())), Focus::History);
         let inner = block.inner(history);
         f.render_widget(block, history);
         let h = (inner.height as usize).saturating_sub(1);
@@ -728,7 +730,7 @@ impl Tui {
         }
         let mut lines = vec![Line::from(format!(
             "{:>8}  {:<12}  {:>9}  Q R  {:>7}  Payload",
-            "seq", "Zeit", "Δ", "Bytes"
+            "seq", t!("history.time"), "Δ", t!("history.bytes")
         ))
         .style(dim)];
         for i in self.history_offset..(self.history_offset + h).min(n) {
@@ -762,22 +764,24 @@ impl Tui {
     fn draw_status(&self, f: &mut Frame, area: Rect) {
         let t = &self.mon.tree;
         let mut left = format!(
-            " {} Topics · {} Knoten · {} Nachrichten · {:.0} msg/s · Speicher {} / {}",
-            t.topics,
-            t.node_count(),
-            t.messages,
-            self.mon.rate(),
-            fmt::bytes(t.bytes),
-            fmt::bytes(t.budget)
+            " {} · {} · {} · {} · {}",
+            t!("bar.topics", n = t.topics),
+            t!("bar.nodes", n = t.node_count()),
+            t!("bar.messages", n = t.messages),
+            t!("bar.rate", rate = format!("{:.0}", self.mon.rate())),
+            t!("bar.memory", used = fmt::bytes(t.bytes), budget = fmt::bytes(t.budget)),
         );
         if self.mon.dropped > 0 {
-            left.push_str(&format!(" · {} verworfen", self.mon.dropped));
+            left.push_str(&format!(" · {}", t!("bar.dropped", n = self.mon.dropped)));
         }
         let right = format!(
-            "Draw {:.1} ms · Ingest {} in {:.2} ms · ? Hilfe ",
-            self.draw_time.as_secs_f64() * 1000.0,
-            self.mon.ingest_batch,
-            self.mon.ingest_time.as_secs_f64() * 1000.0
+            "{} ",
+            t!(
+                "bar.timings_tui",
+                frame = format!("{:.1}", self.draw_time.as_secs_f64() * 1000.0),
+                n = self.mon.ingest_batch,
+                ingest = format!("{:.2}", self.mon.ingest_time.as_secs_f64() * 1000.0)
+            )
         );
         let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(right.chars().count() as u16)]).areas(area);
         f.render_widget(Line::from(left).style(Style::new().fg(Color::Gray).bg(Color::Indexed(235))), l);
@@ -789,7 +793,7 @@ impl Tui {
         f.render_widget(Clear, area);
         let block = Block::bordered()
             .border_style(Style::new().fg(Color::Cyan))
-            .title(" Senden · Tab Feld · Enter senden · Strg+J Zeilenumbruch · Strg+U leeren · Esc schließen ");
+            .title(format!(" {} ", t!("publish.dialog")));
         let inner = block.inner(area);
         f.render_widget(block, area);
         let fm = &self.form;
@@ -798,13 +802,13 @@ impl Tui {
         let [t, p, o] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(inner);
         f.render_widget(
-            Line::from(vec![Span::styled("Topic    ", mark(0)), Span::raw(format!("{}{}", fm.topic, cursor(0)))]),
+            Line::from(vec![Span::styled(format!("{:<9}", t!("publish.topic_label")), mark(0)), Span::raw(format!("{}{}", fm.topic, cursor(0)))]),
             t,
         );
         let payload = Paragraph::new(format!("{}{}", fm.payload, cursor(1)))
             .wrap(Wrap { trim: false })
             .block(Block::bordered().border_style(mark(1)).title(Span::styled(
-                format!(" Payload {} B{} ", fm.payload.len(), payload::json_warning(&fm.payload).map(|w| format!(" · {w}")).unwrap_or_default()),
+                format!(" {}{} ", t!("publish.payload_label", n = fm.payload.len()), payload::json_warning(&fm.payload).map(|w| format!(" · {w}")).unwrap_or_default()),
                 mark(1),
             )));
         f.render_widget(payload, p);
@@ -813,9 +817,9 @@ impl Tui {
                 Span::styled("QoS ", mark(2)),
                 Span::raw(format!("◂ {} ▸", fm.qos)),
                 Span::raw("    "),
-                Span::styled("Retain ", mark(3)),
+                Span::styled(format!("{} ", t!("publish.retain_label")), mark(3)),
                 Span::raw(if fm.retain { "[x]" } else { "[ ]" }),
-                Span::styled("  (Leertaste)", Style::new().fg(Color::DarkGray)),
+                Span::styled(format!("  {}", t!("publish.space")), Style::new().fg(Color::DarkGray)),
             ]),
             o,
         );
@@ -827,9 +831,9 @@ fn draw_help(f: &mut Frame) {
     f.render_widget(Clear, area);
     let lines: Vec<Line> = KEYS
         .iter()
-        .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<20}"), Style::new().fg(Color::Cyan)), Span::raw(*d)]))
+        .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<20}"), Style::new().fg(Color::Cyan)), Span::raw(i18n::get(d))]))
         .collect();
-    let block = Block::bordered().border_style(Style::new().fg(Color::Cyan)).title(" Tasten · beliebige Taste schließt ");
+    let block = Block::bordered().border_style(Style::new().fg(Color::Cyan)).title(format!(" {} ", t!("tui.keys_title")));
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -863,6 +867,7 @@ fn run(term: &mut DefaultTerminal, app: &mut Tui) -> io::Result<()> {
         }
         if last_draw.elapsed() >= FRAME {
             dirty |= app.mon.ingest() > 0;
+            app.check_selection();
             if dirty || last_draw.elapsed() >= IDLE_REDRAW {
                 let start = Instant::now();
                 term.draw(|f| app.draw(f))?;
@@ -876,6 +881,14 @@ fn run(term: &mut DefaultTerminal, app: &mut Tui) -> io::Result<()> {
 
 fn main() {
     let mut config = Config::load();
+    // The language must be known before --help or argument errors are printed.
+    let args: Vec<String> = std::env::args().collect();
+    let lang = args
+        .iter()
+        .position(|a| a == "-l" || a == "--lang")
+        .and_then(|i| args.get(i + 1).cloned())
+        .unwrap_or_else(|| config.language.clone());
+    i18n::init(&lang);
     let profile = match parse_args(&mut config) {
         Ok(p) => p,
         Err(e) => {

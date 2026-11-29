@@ -1,0 +1,177 @@
+# English UI texts. This file is the reference: every key must exist here.
+# To add a language, copy this file to locales/<code>.toml (e.g. de.toml) and
+# translate the values. Missing keys fall back to English. Placeholders in
+# braces ({name}) must stay as they are.
+
+[status]
+disconnected = "disconnected"
+connecting = "connecting …"
+connected = "connected"
+error = "Error: {error}"
+
+[bar]
+topics = "{n} topics"
+nodes = "{n} nodes"
+messages = "{n} messages"
+rate = "{rate} msg/s"
+memory = "memory {used} / {budget}"
+dropped = "{n} dropped (UI too slow)"
+timings = "frame {frame} ms · ingest {n} msg in {ingest} ms"
+timings_tui = "draw {frame} ms · ingest {n} in {ingest} ms · ? help"
+
+[action]
+connect = "Connect"
+disconnect = "Disconnect"
+profiles = "Profiles …"
+clear = "Clear"
+clear_hint = "Clear tree and history"
+copy = "Copy"
+publish_here = "Publish here"
+publish_here_hint = "Use this topic in the publish form"
+expand_all = "Expand all"
+collapse_all = "Collapse all"
+live = "Live"
+live_hint = "Always show the newest message"
+save = "Save"
+new = "New"
+delete = "Delete"
+
+[tree]
+title = "topics ({n})"
+filter = "Filter topics …"
+filter_title = "filter: {filter} ({n})"
+empty = "No messages yet."
+no_match = "No topic matches."
+empty_segment = "(empty)"
+
+[details]
+title = "details"
+select = "Select a topic on the left (arrow keys work too)."
+select_tui = "Select a topic on the left: ↑↓ and Enter, / filters, ? shows all keys."
+config = "config: {n} profiles"
+no_messages = "No messages on this topic · {total} messages in {children} direct subtopics"
+stats = "{received} received · {stored} stored ({bytes} payload) · {rate} msg/s (10 s) · oldest {oldest}"
+received = "{n} received"
+stats_rest = " · {stored} stored ({bytes} payload) · {rate} msg/s (10 s) · oldest {oldest}"
+retain = "retain"
+no_retain = "no retain"
+live_tag = "LIVE"
+live_key = "L = live"
+
+[view]
+auto = "Auto"
+text = "Text"
+json = "JSON"
+hex = "Hex"
+title = "payload [{view}] · v switches"
+
+[history]
+title = "history ({n})"
+time = "time"
+bytes = "bytes"
+
+[kind]
+binary = "binary"
+
+[payload]
+empty = "(empty)"
+binary = "<{n} bytes binary>"
+truncated = "… truncated, message has {n} bytes"
+not_json = "(not valid JSON)"
+invalid_json = "invalid JSON"
+
+[publish]
+title = "Publish"
+topic_hint = "topic, e.g. home/kitchen/light/set"
+payload_hint = "payload"
+retain = "Retain"
+bad_topic = "Topic is empty or contains + / #"
+not_connected = "Not connected"
+hint = "Publish message (Ctrl+Enter)"
+recent = "Recently published"
+not_sent = "Not sent: not connected."
+sent = "published: {topic} ({n} B)"
+dialog = "Publish · Tab field · Enter send · Ctrl+J newline · Ctrl+U clear · Esc close"
+topic_label = "topic"
+payload_label = "payload {n} B"
+retain_label = "retain"
+space = "(Space)"
+
+[copy]
+topic = "Topic copied"
+payload = "Payload copied ({n} B)"
+
+[profiles]
+title = "Connection profiles"
+new_name = "New profile"
+name = "Name"
+host = "Host"
+host_hint = "broker.local, mock, mock-stress"
+port = "Port"
+tls = "TLS"
+tls_hint = "rustls with system certificates (usually port 8883)"
+username = "Username"
+password = "Password"
+client_id = "Client ID"
+client_id_hint = "empty = mqtt-manager-<random>"
+filter = "Filter"
+filter_hint = "#  or  home/#, zigbee2mqtt/+"
+sub_qos = "Sub QoS"
+qos0 = "0 – fastest, shown QoS is always 0"
+qos1 = "1 – shows QoS 0/1, one PUBACK per message"
+qos2 = "2 – shows real QoS, four packets per message"
+mock_hint = "mock: sample data · mock-stress: ~20,000 msg/s on 5,000 topics"
+password_hint = "The password is stored in plain text in config.toml. Changes apply on the next connect."
+history = "History per topic"
+history_unit = " messages"
+memory = "Total memory"
+memory_hint = "When memory is full, the oldest messages across all topics are dropped; the last value of each topic is kept."
+language = "Language"
+language_auto = "System"
+language_hint = "Applies after a restart."
+
+[config]
+not_saved = "Config not saved: {error}"
+no_dir = "no config directory found"
+
+[tui]
+connect_hint = "c connect · n/N profile"
+keys_title = "Keys · any key closes"
+arg_needs_value = "{arg} needs a value"
+unknown_option = "unknown option {arg}, see --help"
+profile_not_found = "profile \"{name}\" not found, available: {available}"
+usage = """
+mqtt-manager-tui – MQTT in the terminal
+
+Usage:
+  mqtt-manager-tui [options]
+
+Options:
+  -p, --profile NAME   profile from config.toml (name or host), e.g. mock, mock-stress
+  -H, --host HOST      ad-hoc connection instead of a profile
+  -P, --port PORT      port (default 1883, 8883 with --tls)
+  -t, --topic FILTER   subscription filter, repeatable (default #)
+  -u, --user NAME      username; password from MQTT_PASSWORD
+  -q, --qos 0|1|2      subscription QoS (default 0)
+      --tls            TLS with system certificates
+  -l, --lang CODE      UI language, e.g. en (default: config, then system)
+  -h, --help           show this help
+
+Without options the last selected profile is connected. Press ? for key bindings."""
+
+[tui.keys]
+move = "move in the active pane"
+fold = "collapse / expand, left: go to parent"
+toggle = "toggle node"
+pane = "switch pane: topics, history, payload"
+page = "page, first, last"
+filter = "filter topics (Esc clears the filter)"
+all = "expand / collapse all"
+view = "view: auto, text, JSON, hex"
+live = "live: always show the newest message"
+publish = "publish (topic prefilled)"
+copy = "copy topic / payload (OSC 52)"
+connect = "connect / disconnect"
+profile = "next / previous profile (when disconnected)"
+clear = "clear tree and history"
+quit = "quit"

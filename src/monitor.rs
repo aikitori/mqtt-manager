@@ -129,6 +129,10 @@ impl Monitor {
         for m in batch.drain(..) {
             self.tree.insert(&m.topic, m.payload, m.qos, m.retain, m.time_ms, start, self.history_limit);
         }
+        // Give memory back after a burst instead of keeping the peak forever.
+        if batch.capacity() > 65_536 && batch.capacity() > 4 * n {
+            batch.shrink_to(2 * n);
+        }
         self.spare = batch;
         if n > 0 {
             self.ingest_time = start.elapsed();
@@ -180,12 +184,12 @@ pub mod fmt {
         }
     }
 
-    /// "JSON", "UTF-8" or "binär".
+    /// "JSON", "UTF-8" or "binary".
     pub fn kind(payload: &[u8]) -> &'static str {
         match std::str::from_utf8(payload) {
             Ok(s) if !s.trim().is_empty() && serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok() => "JSON",
             Ok(_) => "UTF-8",
-            Err(_) => "binär",
+            Err(_) => crate::t!("kind.binary"),
         }
     }
 
@@ -200,7 +204,7 @@ pub mod fmt {
             assert_eq!(super::kind(b"{\"a\":1}"), "JSON");
             assert_eq!(super::kind(b"21.5"), "JSON");
             assert_eq!(super::kind(b"ON"), "UTF-8");
-            assert_eq!(super::kind(&[0xff]), "binär");
+            assert_eq!(super::kind(&[0xff]), "binary");
         }
     }
 }

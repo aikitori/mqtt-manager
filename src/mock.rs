@@ -16,7 +16,7 @@ const RETAINED: &[(&str, &str)] = &[
     ("devices/esp-dht/availability", "online"),
     ("devices/esp-dht/config", r#"{"name":"DHT Wohnzimmer","model":"ESP32","sw":"2024.10.1"}"#),
     ("zigbee2mqtt/bridge/state", r#"{"state":"online"}"#),
-    ("deep/a/b/c/d/e/f", "tief verschachtelt"),
+    ("deep/a/b/c/d/e/f", "deeply nested"),
     ("$SYS/broker/version", "mock 1.0"),
 ];
 
@@ -127,7 +127,7 @@ fn traffic(n: u64) -> Vec<(String, Vec<u8>, u8)> {
         out.push(("garage/door/raw".into(), vec![0x02, (n & 0xff) as u8, 0xff, 0x00, 0x10, 0x7f, 0x80, 0x03], 0));
     }
     if n.is_multiple_of(40) {
-        out.push(("logs/server".into(), format!("Zeile {n}\nnoch eine Zeile\n  eingerückt").into_bytes(), 0));
+        out.push(("logs/server".into(), format!("line {n}\nanother line\n  indented").into_bytes(), 0));
     }
     out
 }
