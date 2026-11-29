@@ -1,0 +1,60 @@
+name: release
+
+# Builds the binaries for a published GitHub release and attaches them.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload to"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  assets:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 keeps the glibc requirement low enough for older distributions.
+          - os: ubuntu-22.04
+            name: linux-x86_64
+          - os: windows-latest
+            name: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          dir=mqtt-manager-$TAG-${{ matrix.name }}
+          mkdir $dir
+          cp target/release/mqtt-manager target/release/mqtt-manager-tui README.md LICENSE $dir/
+          tar czf $dir.tar.gz $dir
+          sha256sum $dir.tar.gz > $dir.tar.gz.sha256
+          gh release upload "$TAG" $dir.tar.gz $dir.tar.gz.sha256 --clobber
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "mqtt-manager-$env:TAG-${{ matrix.name }}"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/mqtt-manager.exe, target/release/mqtt-manager-tui.exe, README.md, LICENSE $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $dir.zip" | Out-File -Encoding ascii "$dir.zip.sha256"
+          gh release upload "$env:TAG" "$dir.zip" "$dir.zip.sha256" --clobber

@@ -1,6 +1,7 @@
 # mqtt-manager
 
 [![build](https://github.com/aikitori/mqtt-manager/actions/workflows/build.yml/badge.svg)](https://github.com/aikitori/mqtt-manager/actions/workflows/build.yml)
+[![release](https://img.shields.io/github/v/release/aikitori/mqtt-manager)](https://github.com/aikitori/mqtt-manager/releases/latest)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-stable-orange.svg)
 ![MQTT](https://img.shields.io/badge/MQTT-3.1.1%20%7C%205-660066.svg)
@@ -33,8 +34,8 @@ inspect the history of every topic and publish messages, over MQTT 3.1.1 or MQTT
 
 ## Install
 
-Download the binaries for Linux or Windows from the artifacts of the latest
-[build](https://github.com/aikitori/mqtt-manager/actions/workflows/build.yml), or build from source:
+Download the binaries for Linux or Windows from the
+[latest release](https://github.com/aikitori/mqtt-manager/releases/latest), or build from source:
 
 ```sh
 cargo install --git https://github.com/aikitori/mqtt-manager
