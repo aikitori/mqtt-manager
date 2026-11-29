@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Key, RichText, Sense, Ui};
 
-use mqtt_manager::config::Protocol;
 use mqtt_manager::config::{Config, Profile};
+use mqtt_manager::config::{Protocol, UiFont};
 use mqtt_manager::monitor::{fmt, Monitor};
 use mqtt_manager::mqtt::{Props, Status, Wake};
 use mqtt_manager::payload::{self, View};
@@ -111,6 +111,7 @@ impl App {
         });
         let mut config = Config::load();
         mqtt_manager::i18n::init(&config.language);
+        apply_font(&cc.egui_ctx, config.font);
         let screenshot = std::env::var("MQTT_MANAGER_SCREENSHOT").ok().map(|path| Screenshot {
             path,
             select: std::env::var("MQTT_MANAGER_SELECT").ok(),
@@ -433,7 +434,8 @@ impl App {
                         ui.add_space(indent * depth.saturating_sub(1) as f32);
                         if has_children {
                             let (_, resp) = ui.allocate_exact_size(egui::vec2(icon_w, row_h), Sense::click());
-                            egui::collapsing_header::paint_default_icon(ui, if expanded { 1.0 } else { 0.0 }, &resp);
+                            let openness = ui.ctx().animate_bool(resp.id, expanded);
+                            paint_chevron(ui, &resp, openness);
                             if resp.clicked() {
                                 toggle = Some(id);
                             }
@@ -813,6 +815,16 @@ impl App {
             ui.label(RichText::new(t!("profiles.password_hint")).small().weak());
             ui.separator();
             egui::Grid::new("limits").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(t!("profiles.font"));
+                ui.horizontal(|ui| {
+                    let before = self.config.font;
+                    ui.radio_value(&mut self.config.font, UiFont::Sans, t!("profiles.font_sans"));
+                    ui.radio_value(&mut self.config.font, UiFont::Mono, t!("profiles.font_mono"));
+                    if self.config.font != before {
+                        apply_font(ui.ctx(), self.config.font);
+                    }
+                });
+                ui.end_row();
                 ui.label(t!("profiles.language"));
                 let current = if self.config.language == "auto" {
                     t!("profiles.language_auto").to_owned()
@@ -885,6 +897,32 @@ impl App {
         }
         ctx.request_repaint_after(Duration::from_millis(100));
     }
+}
+
+/// Switches every text style except code between proportional and monospace.
+fn apply_font(ctx: &egui::Context, font: UiFont) {
+    let family = match font {
+        UiFont::Sans => egui::FontFamily::Proportional,
+        UiFont::Mono => egui::FontFamily::Monospace,
+    };
+    ctx.style_mut(|style| {
+        for (text_style, id) in style.text_styles.iter_mut() {
+            if *text_style != egui::TextStyle::Monospace {
+                id.family = family.clone();
+            }
+        }
+    });
+}
+
+/// Thin line chevron: `›` when collapsed, rotating to `⌄` when expanded.
+fn paint_chevron(ui: &Ui, resp: &egui::Response, openness: f32) {
+    let c = resp.rect.center();
+    let s = 3.0;
+    let angle = openness * std::f32::consts::FRAC_PI_2;
+    let rot = egui::emath::Rot2::from_angle(angle);
+    let points = [egui::vec2(-s * 0.6, -s), egui::vec2(s * 0.6, 0.0), egui::vec2(-s * 0.6, s)].map(|v| c + rot * v);
+    let color = if resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+    ui.painter().add(egui::Shape::line(points.to_vec(), egui::Stroke::new(1.4_f32, color)));
 }
 
 impl eframe::App for App {

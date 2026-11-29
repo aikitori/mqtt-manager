@@ -23,6 +23,15 @@ impl Protocol {
     }
 }
 
+/// Font family for the GUI text.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UiFont {
+    #[default]
+    Sans,
+    Mono,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Profile {
@@ -107,6 +116,8 @@ pub struct Config {
     pub memory_mb: usize,
     /// UI language code from locales/, or "auto" for the system language.
     pub language: String,
+    /// GUI font family.
+    pub font: UiFont,
     pub profiles: Vec<Profile>,
 }
 
@@ -117,6 +128,7 @@ impl Default for Config {
             history_limit: 1000,
             memory_mb: 512,
             language: "auto".into(),
+            font: UiFont::Sans,
             profiles: vec![Profile::mock(), Profile::stress(), Profile::default()],
         }
     }

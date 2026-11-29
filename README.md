@@ -25,7 +25,7 @@ inspect the history of every topic and publish messages, over MQTT 3.1.1 or MQTT
 - Connection profiles: TLS via rustls with system certificates, username/password, subscription filters,
   subscription QoS
 - Built-in mock broker: host `mock` for sample data, `mock-stress` for about 20,000 msg/s on 5,000 topics
-- English UI, more languages can be added as plain TOML files
+- Sans or monospace UI font, English UI; more languages can be added as plain TOML files
 
 | Terminal UI | Stress test (20k msg/s) | Profiles |
 |---|---|---|
@@ -72,6 +72,7 @@ Profiles live in `config.toml` in the platform config directory
 history_limit = 1000   # messages kept per topic
 memory_mb = 512        # memory for all stored messages
 language = "auto"      # or a code from locales/, e.g. "en"
+font = "sans"          # GUI font: "sans" or "mono"
 
 [[profiles]]
 name = "Home broker"
