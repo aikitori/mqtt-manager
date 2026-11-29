@@ -36,6 +36,11 @@ save = "Save"
 new = "New"
 delete = "Delete"
 
+[tabs]
+new = "New tab (Ctrl+T)"
+close = "Close tab (Ctrl+W)"
+rate = "{rate}/s"
+
 [tree]
 title = "topics ({n})"
 filter = "Filter topics …"
@@ -139,8 +144,11 @@ mock_hint = "mock: sample data · mock-stress: ~20,000 msg/s on 5,000 topics"
 password_hint = "The password is stored in plain text in config.toml. Changes apply on the next connect."
 history = "History per topic"
 history_unit = " messages"
-memory = "Total memory"
+memory = "Memory per connection"
 memory_hint = "When memory is full, the oldest messages across all topics are dropped; the last value of each topic is kept."
+presets = "Add public test brokers"
+presets_hint = "test.mosquitto.org, broker.hivemq.com, broker.emqx.io. Anyone can publish there."
+presets_added = "{n} profile(s) added"
 font = "Font"
 font_sans = "Sans"
 font_mono = "Monospace"
@@ -160,6 +168,7 @@ no_dir = "no config directory found"
 [tui]
 connect_hint = "c connect · n/N profile"
 keys_title = "Keys · any key closes"
+tabs_hint = "t new · w close · [ ] switch"
 bad_protocol = "--mqtt must be 3 or 5, not {value}"
 arg_needs_value = "{arg} needs a value"
 unknown_option = "unknown option {arg}, see --help"
@@ -171,8 +180,8 @@ Usage:
   mqtt-manager-tui [options]
 
 Options:
-  -p, --profile NAME   profile from config.toml (name or host), e.g. mock, mock-stress
-  -H, --host HOST      ad-hoc connection instead of a profile
+  -p, --profile NAME   profile from config.toml (name or host), repeatable: one tab each
+  -H, --host HOST      ad-hoc connection, opened as an extra tab
   -P, --port PORT      port (default 1883, 8883 with --tls)
   -t, --topic FILTER   subscription filter, repeatable (default #)
   -u, --user NAME      username; password from MQTT_PASSWORD
@@ -182,7 +191,7 @@ Options:
   -l, --lang CODE      UI language, e.g. en (default: config, then system)
   -h, --help           show this help
 
-Without options the last selected profile is connected. Press ? for key bindings."""
+Without options the tabs last open in the GUI (or the last profile) are connected. Press ? for key bindings."""
 
 [tui.keys]
 move = "move in the active pane"
@@ -199,4 +208,6 @@ copy = "copy topic / payload (OSC 52)"
 connect = "connect / disconnect"
 profile = "next / previous profile (when disconnected)"
 clear = "clear tree and history"
+tab_new_close = "new tab / close tab"
+tab_switch = "previous / next tab, jump to tab"
 quit = "quit"

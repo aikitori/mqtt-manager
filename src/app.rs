@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, Key, RichText, Sense, Ui};
 use mqtt_manager::config::{Config, Profile};
 use mqtt_manager::config::{Protocol, UiFont};
 use mqtt_manager::monitor::{fmt, Monitor};
-use mqtt_manager::mqtt::{Props, Status, Wake};
+use mqtt_manager::mqtt::{Props, Status, Wake, Waker};
 use mqtt_manager::payload::{self, View};
 use mqtt_manager::t;
 use mqtt_manager::tree::NodeId;
@@ -73,10 +73,13 @@ struct Screenshot {
     stage: u8,
 }
 
-pub struct App {
-    config: Config,
+/// Everything that belongs to one connection.
+struct Tab {
+    /// Index into `config.profiles`.
+    profile: usize,
+    /// Unique per tab, keeps scroll positions apart.
+    uid: u64,
     mon: Monitor,
-    timings: Timings,
     filter: String,
     rows: Vec<NodeId>,
     rows_key: Option<(u64, usize, String)>,
@@ -95,40 +98,15 @@ pub struct App {
     pub_props: PropsForm,
     show_props: bool,
     sent: Vec<Sent>,
-    show_profiles: bool,
-    edit: usize,
     notice: Option<String>,
-    screenshot: Option<Screenshot>,
 }
 
-impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        let waker = std::sync::Arc::new(move |w: Wake| match w {
-            Wake::Now => ctx.request_repaint(),
-            // Coalesce: one repaint per ~30 ms batch, however many messages arrive.
-            Wake::Soon => ctx.request_repaint_after(Duration::from_millis(30)),
-        });
-        let mut config = Config::load();
-        mqtt_manager::i18n::init(&config.language);
-        apply_font(&cc.egui_ctx, config.font);
-        let screenshot = std::env::var("MQTT_MANAGER_SCREENSHOT").ok().map(|path| Screenshot {
-            path,
-            select: std::env::var("MQTT_MANAGER_SELECT").ok(),
-            profiles: std::env::var("MQTT_MANAGER_PROFILES").is_ok(),
-            started: Instant::now(),
-            stage: 0,
-        });
-        if let Ok(name) = std::env::var("MQTT_MANAGER_PROFILE") {
-            if let Some(i) = config.profiles.iter().position(|p| p.name == name || p.host == name) {
-                config.selected = i;
-            }
-        }
-        let mon = Monitor::new(waker, config.memory_mb << 20, config.history_limit);
-        let mut app = Self {
-            config,
-            mon,
-            timings: Timings::default(),
+impl Tab {
+    fn new(waker: Waker, config: &Config, profile: usize, uid: u64) -> Self {
+        Self {
+            profile,
+            uid,
+            mon: Monitor::new(waker, config.memory_mb << 20, config.history_limit),
             filter: String::new(),
             rows: Vec::new(),
             rows_key: None,
@@ -145,94 +123,306 @@ impl App {
             pub_props: PropsForm::default(),
             show_props: false,
             sent: Vec::new(),
+            notice: None,
+        }
+    }
+}
+
+pub struct App {
+    config: Config,
+    waker: Waker,
+    /// The active tab. Its slot in `tabs` holds an idle placeholder.
+    tab: Tab,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_uid: u64,
+    timings: Timings,
+    show_profiles: bool,
+    edit: usize,
+    screenshot: Option<Screenshot>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let waker: Waker = std::sync::Arc::new(move |w: Wake| match w {
+            Wake::Now => ctx.request_repaint(),
+            // Coalesce: one repaint per ~30 ms batch, however many messages arrive.
+            Wake::Soon => ctx.request_repaint_after(Duration::from_millis(30)),
+        });
+        let mut config = Config::load();
+        mqtt_manager::i18n::init(&config.language);
+        apply_font(&cc.egui_ctx, config.font);
+        let screenshot = std::env::var("MQTT_MANAGER_SCREENSHOT").ok().map(|path| Screenshot {
+            path,
+            select: std::env::var("MQTT_MANAGER_SELECT").ok(),
+            profiles: std::env::var("MQTT_MANAGER_PROFILES").is_ok(),
+            started: Instant::now(),
+            stage: 0,
+        });
+        // Restore the open tabs; MQTT_MANAGER_PROFILE (comma separated) overrides them.
+        let mut open: Vec<usize> = config.tabs.iter().filter_map(|n| config.profile_index(n)).collect();
+        let mut active = config.active_tab;
+        if let Ok(names) = std::env::var("MQTT_MANAGER_PROFILE") {
+            open = names
+                .split(',')
+                .filter_map(|n| config.profiles.iter().position(|p| p.name == n.trim() || p.host == n.trim()))
+                .collect();
+            active = 0;
+        }
+        if open.is_empty() {
+            open.push(config.selected);
+        }
+        let active = active.min(open.len() - 1);
+        config.selected = open[active];
+        let tabs: Vec<Tab> =
+            open.iter().enumerate().map(|(i, &profile)| Tab::new(waker.clone(), &config, profile, i as u64)).collect();
+        let tab = Tab::new(waker.clone(), &config, open[active], active as u64);
+        let mut app = Self {
+            next_uid: tabs.len() as u64,
+            config,
+            waker,
+            tab,
+            tabs,
+            active,
+            timings: Timings::default(),
             show_profiles: false,
             edit: 0,
-            notice: None,
             screenshot,
         };
+        // `app.tab` is the active tab; its twin in `tabs[active]` serves as the
+        // idle placeholder until the next switch.
         if app.screenshot.is_some() {
-            app.connect();
+            for i in 0..app.tabs.len() {
+                app.switch_tab(i);
+                app.connect();
+            }
+            app.switch_tab(0);
         }
         app
     }
 
+    fn switch_tab(&mut self, i: usize) {
+        if i == self.active || i >= self.tabs.len() {
+            return;
+        }
+        std::mem::swap(&mut self.tab, &mut self.tabs[self.active]);
+        std::mem::swap(&mut self.tab, &mut self.tabs[i]);
+        self.active = i;
+    }
+
+    fn new_tab(&mut self) {
+        let tab = Tab::new(self.waker.clone(), &self.config, self.config.selected, self.next_uid);
+        self.next_uid += 1;
+        self.tabs.push(tab);
+        let i = self.tabs.len() - 1;
+        self.switch_tab(i);
+        self.save_config();
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i == self.active {
+            self.tab.mon.disconnect();
+        } else {
+            self.tabs[i].mon.disconnect();
+        }
+        if self.tabs.len() == 1 {
+            // Keep one tab: replace it with a fresh one.
+            self.tab = Tab::new(self.waker.clone(), &self.config, self.tab.profile, self.next_uid);
+            self.next_uid += 1;
+        } else if i == self.active {
+            let next = if i + 1 < self.tabs.len() { i + 1 } else { i - 1 };
+            self.switch_tab(next);
+            self.tabs.remove(i);
+            if self.active > i {
+                self.active -= 1;
+            }
+        } else {
+            self.tabs.remove(i);
+            if self.active > i {
+                self.active -= 1;
+            }
+        }
+        self.save_config();
+    }
+
+    /// The tab at position `i`, whether active or not.
+    fn tab_at(&self, i: usize) -> &Tab {
+        if i == self.active {
+            &self.tab
+        } else {
+            &self.tabs[i]
+        }
+    }
+
+    fn tab_bar(&mut self, ui: &mut Ui) {
+        let mut switch = None;
+        let mut close = None;
+        ui.horizontal(|ui| {
+            for i in 0..self.tabs.len() {
+                let tab = self.tab_at(i);
+                let name = self.config.profiles.get(tab.profile).map_or("?", |p| p.name.as_str());
+                let color = match tab.mon.status {
+                    Status::Disconnected => ui.visuals().weak_text_color(),
+                    Status::Connecting => Color32::from_rgb(210, 160, 30),
+                    Status::Connected => FRESH,
+                    Status::Error(_) => ui.visuals().error_fg_color,
+                };
+                let rate = tab.mon.rate();
+                let selected = i == self.active;
+                let frame = egui::Frame::none()
+                    .fill(if selected {
+                        ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(6.0, 2.0));
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                        let mut text = RichText::new(name);
+                        if selected {
+                            text = text.strong();
+                        }
+                        if ui.add(egui::Label::new(text).sense(Sense::click())).clicked() {
+                            switch = Some(i);
+                        }
+                        if tab.mon.status == Status::Connected && rate >= 0.5 {
+                            ui.label(RichText::new(t!("tabs.rate", rate = format!("{rate:.0}"))).small().weak());
+                        }
+                        if ui
+                            .add(egui::Button::new(RichText::new("×").small()).frame(false))
+                            .on_hover_text(t!("tabs.close"))
+                            .clicked()
+                        {
+                            close = Some(i);
+                        }
+                    });
+                });
+            }
+            if ui.add(egui::Button::new("+").frame(false)).on_hover_text(t!("tabs.new")).clicked() {
+                self.new_tab();
+            }
+        });
+        if let Some(i) = switch {
+            self.switch_tab(i);
+        }
+        if let Some(i) = close {
+            self.close_tab(i);
+        }
+    }
+
+    fn tab_shortcuts(&mut self, ctx: &egui::Context) {
+        let (new, close, next) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, Key::T),
+                i.consume_key(egui::Modifiers::COMMAND, Key::W),
+                i.consume_key(egui::Modifiers::CTRL, Key::Tab),
+            )
+        });
+        if new {
+            self.new_tab();
+        }
+        if close {
+            self.close_tab(self.active);
+        }
+        if next {
+            self.switch_tab((self.active + 1) % self.tabs.len());
+        }
+    }
+
     fn profile(&self) -> &Profile {
-        &self.config.profiles[self.config.selected.min(self.config.profiles.len() - 1)]
+        &self.config.profiles[self.tab.profile.min(self.config.profiles.len() - 1)]
     }
 
     fn clear(&mut self) {
-        self.mon.clear();
-        self.selected = None;
-        self.history_sel = None;
-        self.rendered = None;
-        self.rows_key = None;
+        self.tab.mon.clear();
+        self.tab.selected = None;
+        self.tab.history_sel = None;
+        self.tab.rendered = None;
+        self.tab.rows_key = None;
     }
 
     fn connect(&mut self) {
         self.clear();
         let profile = self.profile().clone();
-        self.mon.connect(&profile);
-        if self.screenshot.is_none() {
-            self.save_config();
-        }
+        self.config.selected = self.tab.profile;
+        self.tab.mon.connect(&profile);
+        self.save_config();
     }
 
     fn disconnect(&mut self) {
-        self.mon.disconnect();
+        self.tab.mon.disconnect();
     }
 
     fn save_config(&mut self) {
         self.config.sanitize();
-        self.mon.tree.budget = self.config.memory_mb << 20;
-        self.mon.history_limit = self.config.history_limit;
-        self.notice = self.config.save().err().map(|e| t!("config.not_saved", error = e));
+        let n = self.config.profiles.len();
+        let (budget, limit) = (self.config.memory_mb << 20, self.config.history_limit);
+        for tab in std::iter::once(&mut self.tab).chain(self.tabs.iter_mut()) {
+            tab.profile = tab.profile.min(n - 1);
+            tab.mon.tree.budget = budget;
+            tab.mon.history_limit = limit;
+        }
+        self.config.tabs =
+            (0..self.tabs.len()).map(|i| self.config.profiles[self.tab_at(i).profile].name.clone()).collect();
+        self.config.active_tab = self.active;
+        if self.screenshot.is_some() {
+            return;
+        }
+        self.tab.notice = self.config.save().err().map(|e| t!("config.not_saved", error = e));
     }
 
     fn select(&mut self, id: NodeId) {
-        if self.selected != Some(id) {
-            self.selected = Some(id);
-            self.selected_serial = self.mon.tree.node(id).serial;
-            self.history_sel = None;
+        if self.tab.selected != Some(id) {
+            self.tab.selected = Some(id);
+            self.tab.selected_serial = self.tab.mon.tree.node(id).serial;
+            self.tab.history_sel = None;
         }
     }
 
     fn publish(&mut self) {
-        let topic = self.pub_topic.trim().to_owned();
-        let props = if self.mon.protocol == Protocol::V5 { self.pub_props.to_props() } else { None };
-        let sent = self.mon.publish(
+        let topic = self.tab.pub_topic.trim().to_owned();
+        let props = if self.tab.mon.protocol == Protocol::V5 { self.tab.pub_props.to_props() } else { None };
+        let sent = self.tab.mon.publish(
             topic.clone(),
-            self.pub_payload.clone().into_bytes(),
-            self.pub_qos,
-            self.pub_retain,
+            self.tab.pub_payload.clone().into_bytes(),
+            self.tab.pub_qos,
+            self.tab.pub_retain,
             props,
         );
         if !sent {
-            self.notice = Some(t!("publish.not_sent").into());
+            self.tab.notice = Some(t!("publish.not_sent").into());
             return;
         }
-        self.notice = None;
-        self.sent.retain(|s| !(s.topic == topic && s.payload == self.pub_payload && s.props == self.pub_props));
-        self.sent.insert(
+        self.tab.notice = None;
+        self.tab
+            .sent
+            .retain(|s| !(s.topic == topic && s.payload == self.tab.pub_payload && s.props == self.tab.pub_props));
+        self.tab.sent.insert(
             0,
             Sent {
                 topic,
-                payload: self.pub_payload.clone(),
-                qos: self.pub_qos,
-                retain: self.pub_retain,
-                props: self.pub_props.clone(),
+                payload: self.tab.pub_payload.clone(),
+                qos: self.tab.pub_qos,
+                retain: self.tab.pub_retain,
+                props: self.tab.pub_props.clone(),
             },
         );
-        self.sent.truncate(15);
+        self.tab.sent.truncate(15);
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let active = self.mon.status != Status::Disconnected;
+            let active = self.tab.mon.status != Status::Disconnected;
             let name = self.profile().name.clone();
             ui.add_enabled_ui(!active, |ui| {
                 egui::ComboBox::from_id_salt("profile").selected_text(name).show_ui(ui, |ui| {
                     for (i, p) in self.config.profiles.iter().enumerate() {
-                        ui.selectable_value(&mut self.config.selected, i, p.name.as_str());
+                        ui.selectable_value(&mut self.tab.profile, i, p.name.as_str());
                     }
                 });
             });
@@ -244,7 +434,7 @@ impl App {
                 self.connect();
             }
 
-            let (text, color) = match &self.mon.status {
+            let (text, color) = match &self.tab.mon.status {
                 Status::Disconnected => (t!("status.disconnected").to_owned(), ui.visuals().weak_text_color()),
                 Status::Connecting => (t!("status.connecting").to_owned(), Color32::from_rgb(210, 160, 30)),
                 Status::Connected => (t!("status.connected").to_owned(), FRESH),
@@ -252,16 +442,16 @@ impl App {
             };
             ui.label(RichText::new(text).color(color));
             if active {
-                ui.label(RichText::new(&self.mon.connection).monospace().weak());
+                ui.label(RichText::new(&self.tab.mon.connection).monospace().weak());
             }
-            if let Some(n) = self.notice.as_ref().or(self.mon.notice.as_ref()) {
+            if let Some(n) = self.tab.notice.as_ref().or(self.tab.mon.notice.as_ref()) {
                 let warn = ui.visuals().warn_fg_color;
                 ui.label(RichText::new(n).color(warn));
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(t!("action.profiles")).clicked() {
-                    self.edit = self.config.selected;
+                    self.edit = self.tab.profile;
                     self.show_profiles = true;
                 }
                 if ui.button(t!("action.clear")).on_hover_text(t!("action.clear_hint")).clicked() {
@@ -273,16 +463,16 @@ impl App {
 
     fn status_bar(&self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let t = &self.mon.tree;
+            let t = &self.tab.mon.tree;
             let mut parts = vec![
                 t!("bar.topics", n = t.topics),
                 t!("bar.nodes", n = t.node_count()),
                 t!("bar.messages", n = t.messages),
-                t!("bar.rate", rate = format!("{:.0}", self.mon.rate())),
+                t!("bar.rate", rate = format!("{:.0}", self.tab.mon.rate())),
                 t!("bar.memory", used = fmt::bytes(t.bytes), budget = fmt::bytes(t.budget)),
             ];
-            if self.mon.dropped > 0 {
-                parts.push(t!("bar.dropped", n = self.mon.dropped));
+            if self.tab.mon.dropped > 0 {
+                parts.push(t!("bar.dropped", n = self.tab.mon.dropped));
             }
             ui.label(RichText::new(parts.join("  ·  ")).monospace().small());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -290,8 +480,8 @@ impl App {
                     RichText::new(t!(
                         "bar.timings",
                         frame = format!("{:.1}", self.timings.frame.as_secs_f64() * 1000.0),
-                        n = self.mon.ingest_batch,
-                        ingest = format!("{:.2}", self.mon.ingest_time.as_secs_f64() * 1000.0)
+                        n = self.tab.mon.ingest_batch,
+                        ingest = format!("{:.2}", self.tab.mon.ingest_time.as_secs_f64() * 1000.0)
                     ))
                     .monospace()
                     .small()
@@ -303,34 +493,37 @@ impl App {
 
     /// Drops the selection when its topic was evicted (the slot may be reused).
     fn check_selection(&mut self) {
-        if let Some(id) = self.selected {
-            if !self.mon.tree.valid(id, self.selected_serial) {
-                self.selected = None;
-                self.history_sel = None;
-                self.rendered = None;
+        if let Some(id) = self.tab.selected {
+            if !self.tab.mon.tree.valid(id, self.tab.selected_serial) {
+                self.tab.selected = None;
+                self.tab.history_sel = None;
+                self.tab.rendered = None;
             }
         }
     }
 
     fn refresh_rows(&mut self) {
-        let filter = self.filter.trim();
+        let filter = self.tab.filter.trim();
         // In filter mode new messages on new topics can add rows; in tree mode
         // only structural changes (new nodes, expand/collapse) can.
-        let key =
-            (self.mon.tree.structure, if filter.is_empty() { 0 } else { self.mon.tree.topics }, filter.to_owned());
-        if self.rows_key.as_ref() != Some(&key) {
+        let key = (
+            self.tab.mon.tree.structure,
+            if filter.is_empty() { 0 } else { self.tab.mon.tree.topics },
+            filter.to_owned(),
+        );
+        if self.tab.rows_key.as_ref() != Some(&key) {
             if filter.is_empty() {
-                self.mon.tree.visible_rows(&mut self.rows);
+                self.tab.mon.tree.visible_rows(&mut self.tab.rows);
             } else {
-                self.mon.tree.matching(filter, &mut self.rows);
+                self.tab.mon.tree.matching(filter, &mut self.tab.rows);
             }
-            self.rows_key = Some(key);
+            self.tab.rows_key = Some(key);
         }
     }
 
     /// Arrow keys: up/down move, left/right collapse/expand.
     fn tree_keys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() || self.rows.is_empty() {
+        if ctx.wants_keyboard_input() || self.tab.rows.is_empty() {
             return;
         }
         let (up, down, left, right) = ctx.input(|i| {
@@ -344,33 +537,33 @@ impl App {
         if !(up || down || left || right) {
             return;
         }
-        let pos = self.selected.and_then(|s| self.rows.iter().position(|&r| r == s));
-        let flat = !self.filter.trim().is_empty();
+        let pos = self.tab.selected.and_then(|s| self.tab.rows.iter().position(|&r| r == s));
+        let flat = !self.tab.filter.trim().is_empty();
         match pos {
             None => {
-                self.select(self.rows[0]);
-                self.scroll_to = Some(0);
+                self.select(self.tab.rows[0]);
+                self.tab.scroll_to = Some(0);
             }
             Some(p) => {
-                let id = self.rows[p];
-                let node = self.mon.tree.node(id);
+                let id = self.tab.rows[p];
+                let node = self.tab.mon.tree.node(id);
                 if up && p > 0 {
-                    self.select(self.rows[p - 1]);
-                    self.scroll_to = Some(p - 1);
-                } else if down && p + 1 < self.rows.len() {
-                    self.select(self.rows[p + 1]);
-                    self.scroll_to = Some(p + 1);
+                    self.select(self.tab.rows[p - 1]);
+                    self.tab.scroll_to = Some(p - 1);
+                } else if down && p + 1 < self.tab.rows.len() {
+                    self.select(self.tab.rows[p + 1]);
+                    self.tab.scroll_to = Some(p + 1);
                 } else if !flat && right && !node.children.is_empty() && !node.expanded {
-                    self.mon.tree.toggle(id);
+                    self.tab.mon.tree.toggle(id);
                 } else if !flat && left {
                     if node.expanded {
-                        self.mon.tree.toggle(id);
+                        self.tab.mon.tree.toggle(id);
                     } else if node.depth > 1 {
                         let parent = node.parent;
                         self.select(parent);
-                        self.rows_key = None;
+                        self.tab.rows_key = None;
                         self.refresh_rows();
-                        self.scroll_to = self.rows.iter().position(|&r| r == parent);
+                        self.tab.scroll_to = self.tab.rows.iter().position(|&r| r == parent);
                     }
                 }
             }
@@ -380,15 +573,15 @@ impl App {
     fn tree_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
+                egui::TextEdit::singleline(&mut self.tab.filter)
                     .hint_text(t!("tree.filter"))
                     .desired_width(ui.available_width() - 90.0),
             );
             if ui.small_button("+").on_hover_text(t!("action.expand_all")).clicked() {
-                self.mon.tree.set_expanded_all(true);
+                self.tab.mon.tree.set_expanded_all(true);
             }
             if ui.small_button("−").on_hover_text(t!("action.collapse_all")).clicked() {
-                self.mon.tree.set_expanded_all(false);
+                self.tab.mon.tree.set_expanded_all(false);
             }
         });
         ui.separator();
@@ -396,13 +589,13 @@ impl App {
         self.tree_keys(ui.ctx());
         self.refresh_rows();
 
-        if self.rows.is_empty() {
-            let text = if self.mon.tree.node_count() == 0 { t!("tree.empty") } else { t!("tree.no_match") };
+        if self.tab.rows.is_empty() {
+            let text = if self.tab.mon.tree.node_count() == 0 { t!("tree.empty") } else { t!("tree.no_match") };
             ui.label(RichText::new(text).weak());
             return;
         }
 
-        let flat = !self.filter.trim().is_empty();
+        let flat = !self.tab.filter.trim().is_empty();
         let row_h = ui.spacing().interact_size.y;
         let icon_w = ui.spacing().icon_width;
         let indent = ui.spacing().indent;
@@ -411,15 +604,15 @@ impl App {
         let mut toggle = None;
         let mut picked = None;
 
-        let mut area = egui::ScrollArea::both().id_salt("tree").auto_shrink([false, false]);
-        if let Some(i) = self.scroll_to.take() {
+        let mut area = egui::ScrollArea::both().id_salt(("tree", self.tab.uid)).auto_shrink([false, false]);
+        if let Some(i) = self.tab.scroll_to.take() {
             let step = row_h + ui.spacing().item_spacing.y;
             area = area.vertical_scroll_offset((i as f32 * step - 3.0 * step).max(0.0));
         }
         // Only the rows on screen are laid out.
-        area.show_rows(ui, row_h, self.rows.len(), |ui, range| {
-            for &id in &self.rows[range] {
-                let node = self.mon.tree.node(id);
+        area.show_rows(ui, row_h, self.tab.rows.len(), |ui, range| {
+            for &id in &self.tab.rows[range] {
+                let node = self.tab.mon.tree.node(id);
                 let fresh = node.touched.is_some_and(|t| now.duration_since(t) < FLASH);
                 let has_children = !node.children.is_empty();
                 let expanded = node.expanded;
@@ -451,7 +644,7 @@ impl App {
                     if fresh {
                         text = text.color(FRESH);
                     }
-                    let resp = ui.selectable_label(self.selected == Some(id), text);
+                    let resp = ui.selectable_label(self.tab.selected == Some(id), text);
                     if resp.clicked() {
                         picked = Some(id);
                     }
@@ -460,19 +653,19 @@ impl App {
                     }
                     ui.label(RichText::new(count.to_string()).small().weak());
                     if has_messages {
-                        let preview = self.mon.tree.preview(id, 48);
+                        let preview = self.tab.mon.tree.preview(id, 48);
                         ui.label(RichText::new(preview).monospace().weak());
                     }
                 });
             }
         });
         if let Some(id) = toggle {
-            self.mon.tree.toggle(id);
+            self.tab.mon.tree.toggle(id);
         }
         if let Some(id) = picked {
             self.select(id);
             if flat {
-                self.mon.tree.reveal(id);
+                self.tab.mon.tree.reveal(id);
             }
         }
         if flashing {
@@ -481,30 +674,30 @@ impl App {
     }
 
     fn details_panel(&mut self, ui: &mut Ui) {
-        let Some(id) = self.selected else {
+        let Some(id) = self.tab.selected else {
             ui.centered_and_justified(|ui| ui.label(RichText::new(t!("details.select")).weak()));
             return;
         };
-        let path = self.mon.tree.node(id).path.to_string();
+        let path = self.tab.mon.tree.node(id).path.to_string();
         ui.horizontal(|ui| {
             ui.heading(RichText::new(&path).monospace());
             if ui.small_button(t!("action.copy")).clicked() {
                 ui.output_mut(|o| o.copied_text = path.clone());
             }
             if ui.small_button(t!("action.publish_here")).on_hover_text(t!("action.publish_here_hint")).clicked() {
-                self.pub_topic = path.clone();
+                self.tab.pub_topic = path.clone();
             }
         });
 
-        let node = self.mon.tree.node(id);
+        let node = self.tab.mon.tree.node(id);
         let Some(newest) = node.last() else {
             ui.label(t!("details.no_messages", total = node.total, children = node.children.len()));
             return;
         };
-        let msg = self.history_sel.and_then(|s| node.entry(s)).unwrap_or(newest);
+        let msg = self.tab.history_sel.and_then(|s| node.entry(s)).unwrap_or(newest);
 
         // Topic numbers
-        let stats = self.mon.topic_stats(id);
+        let stats = self.tab.mon.topic_stats(id);
         ui.label(
             RichText::new(t!(
                 "details.stats",
@@ -526,12 +719,12 @@ impl App {
                 (View::Json, t!("view.json")),
                 (View::Hex, t!("view.hex")),
             ] {
-                ui.radio_value(&mut self.view, v, name);
+                ui.radio_value(&mut self.tab.view, v, name);
             }
             ui.separator();
-            let live = self.history_sel.is_none();
+            let live = self.tab.history_sel.is_none();
             if ui.selectable_label(live, t!("action.live")).on_hover_text(t!("action.live_hint")).clicked() {
-                self.history_sel = None;
+                self.tab.history_sel = None;
             }
         });
 
@@ -569,15 +762,19 @@ impl App {
                 });
         }
 
-        if self.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.view)) {
-            self.rendered = Some((msg.seq, self.view, payload::render(&msg.payload, self.view)));
+        if self.tab.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.tab.view)) {
+            self.tab.rendered = Some((msg.seq, self.tab.view, payload::render(&msg.payload, self.tab.view)));
         }
-        let text = self.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
+        let text = self.tab.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
         let max_h = ui.available_height() * 0.45;
-        egui::ScrollArea::vertical().id_salt("payload").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-            let mut s = text;
-            ui.add(egui::TextEdit::multiline(&mut s).code_editor().desired_width(f32::INFINITY));
-        });
+        egui::ScrollArea::vertical()
+            .id_salt(("payload", self.tab.uid))
+            .max_height(max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let mut s = text;
+                ui.add(egui::TextEdit::multiline(&mut s).code_editor().desired_width(f32::INFINITY));
+            });
 
         ui.separator();
         ui.label(
@@ -594,7 +791,7 @@ impl App {
         let n = node.history.len();
         let row_h = ui.spacing().interact_size.y;
         let mut clicked = None;
-        egui::ScrollArea::vertical().id_salt("history").auto_shrink([false, false]).show_rows(
+        egui::ScrollArea::vertical().id_salt(("history", self.tab.uid)).auto_shrink([false, false]).show_rows(
             ui,
             row_h,
             n,
@@ -621,7 +818,7 @@ impl App {
             },
         );
         if let Some(seq) = clicked {
-            self.history_sel = Some(seq);
+            self.tab.history_sel = Some(seq);
         }
     }
 
@@ -632,32 +829,32 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new(t!("publish.title")).strong());
             ui.add(
-                egui::TextEdit::singleline(&mut self.pub_topic)
+                egui::TextEdit::singleline(&mut self.tab.pub_topic)
                     .hint_text(t!("publish.topic_hint"))
                     .code_editor()
                     .desired_width(f32::INFINITY),
             );
         });
         ui.add(
-            egui::TextEdit::multiline(&mut self.pub_payload)
+            egui::TextEdit::multiline(&mut self.tab.pub_payload)
                 .hint_text(t!("publish.payload_hint"))
                 .code_editor()
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("qos").selected_text(format!("QoS {}", self.pub_qos)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("qos").selected_text(format!("QoS {}", self.tab.pub_qos)).show_ui(ui, |ui| {
                 for q in 0..=2u8 {
-                    ui.selectable_value(&mut self.pub_qos, q, format!("QoS {q}"));
+                    ui.selectable_value(&mut self.tab.pub_qos, q, format!("QoS {q}"));
                 }
             });
-            ui.checkbox(&mut self.pub_retain, t!("publish.retain"));
-            if self.mon.protocol == Protocol::V5 {
-                ui.toggle_value(&mut self.show_props, t!("publish.props"));
+            ui.checkbox(&mut self.tab.pub_retain, t!("publish.retain"));
+            if self.tab.mon.protocol == Protocol::V5 {
+                ui.toggle_value(&mut self.tab.show_props, t!("publish.props"));
             }
-            let topic = self.pub_topic.trim();
+            let topic = self.tab.pub_topic.trim();
             let topic_ok = !topic.is_empty() && !topic.contains(['+', '#']);
-            let can = topic_ok && self.mon.status == Status::Connected;
+            let can = topic_ok && self.tab.mon.status == Status::Connected;
             let hint = if !topic_ok {
                 t!("publish.bad_topic")
             } else if !can {
@@ -672,15 +869,15 @@ impl App {
             if can && (resp.clicked() || shortcut) {
                 self.publish();
             }
-            ui.label(RichText::new(format!("{} B", self.pub_payload.len())).monospace().small().weak());
-            if let Some(w) = payload::json_warning(&self.pub_payload) {
+            ui.label(RichText::new(format!("{} B", self.tab.pub_payload.len())).monospace().small().weak());
+            if let Some(w) = payload::json_warning(&self.tab.pub_payload) {
                 let warn = ui.visuals().warn_fg_color;
                 ui.label(RichText::new(w).color(warn));
             }
-            if !self.sent.is_empty() {
+            if !self.tab.sent.is_empty() {
                 let mut pick = None;
                 egui::ComboBox::from_id_salt("sent").selected_text(t!("publish.recent")).show_ui(ui, |ui| {
-                    for (i, s) in self.sent.iter().enumerate() {
+                    for (i, s) in self.tab.sent.iter().enumerate() {
                         let label = format!(
                             "{}  Q{}{}  {}",
                             s.topic,
@@ -694,17 +891,17 @@ impl App {
                     }
                 });
                 if let Some(i) = pick {
-                    let s = &self.sent[i];
-                    self.pub_topic = s.topic.clone();
-                    self.pub_payload = s.payload.clone();
-                    self.pub_qos = s.qos;
-                    self.pub_retain = s.retain;
-                    self.pub_props = s.props.clone();
+                    let s = &self.tab.sent[i];
+                    self.tab.pub_topic = s.topic.clone();
+                    self.tab.pub_payload = s.payload.clone();
+                    self.tab.pub_qos = s.qos;
+                    self.tab.pub_retain = s.retain;
+                    self.tab.pub_props = s.props.clone();
                 }
             }
         });
-        if self.show_props && self.mon.protocol == Protocol::V5 {
-            let f = &mut self.pub_props;
+        if self.tab.show_props && self.tab.mon.protocol == Protocol::V5 {
+            let f = &mut self.tab.pub_props;
             egui::Grid::new("pub_props").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
                 ui.label(t!("props.content_type"));
                 ui.add(
@@ -741,14 +938,25 @@ impl App {
                     }
                 }
                 ui.separator();
+                if ui.small_button(t!("profiles.presets")).on_hover_text(t!("profiles.presets_hint")).clicked() {
+                    let n = self.config.add_public_presets();
+                    self.tab.notice = Some(t!("profiles.presets_added", n = n));
+                }
                 if ui.small_button(t!("action.new")).clicked() {
                     self.config.profiles.push(Profile { name: t!("profiles.new_name").into(), ..Profile::default() });
                     self.edit = self.config.profiles.len() - 1;
                 }
                 let can_delete = self.config.profiles.len() > 1;
                 if ui.add_enabled(can_delete, egui::Button::new(t!("action.delete")).small()).clicked() {
-                    self.config.profiles.remove(self.edit);
+                    let removed = self.edit;
+                    self.config.profiles.remove(removed);
                     self.edit = self.edit.min(self.config.profiles.len() - 1);
+                    for tab in std::iter::once(&mut self.tab).chain(self.tabs.iter_mut()) {
+                        if tab.profile > removed {
+                            tab.profile -= 1;
+                        }
+                        tab.profile = tab.profile.min(self.config.profiles.len() - 1);
+                    }
                     if self.config.selected >= self.config.profiles.len() {
                         self.config.selected = self.config.profiles.len() - 1;
                     }
@@ -857,7 +1065,7 @@ impl App {
                 save = true;
             }
         });
-        if (save || (self.show_profiles && !open)) && self.screenshot.is_none() {
+        if save || (self.show_profiles && !open) {
             self.save_config();
         }
         self.show_profiles = open;
@@ -870,8 +1078,8 @@ impl App {
             shot.stage = 1;
             let select = shot.select.clone();
             self.show_profiles = shot.profiles;
-            self.mon.tree.set_expanded_all(true);
-            if let Some(id) = select.and_then(|t| self.mon.tree.get(&t)) {
+            self.tab.mon.tree.set_expanded_all(true);
+            if let Some(id) = select.and_then(|t| self.tab.mon.tree.get(&t)) {
                 self.select(id);
             }
         } else if shot.stage == 1 && elapsed > Duration::from_millis(4000) {
@@ -928,11 +1136,20 @@ fn paint_chevron(ui: &Ui, resp: &egui::Response, openness: f32) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let start = Instant::now();
-        self.mon.ingest();
+        // Background tabs keep receiving; their memory is bounded the same way.
+        self.tab.mon.ingest();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i != self.active {
+                tab.mon.ingest();
+            }
+        }
         self.check_selection();
+        self.tab_shortcuts(ctx);
         self.drive_screenshot(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(4.0);
+            ui.add_space(2.0);
+            self.tab_bar(ui);
+            ui.separator();
             self.top_bar(ui);
             ui.add_space(4.0);
         });
@@ -950,7 +1167,7 @@ impl eframe::App for App {
             self.profiles_window(ctx);
         }
         // Keep the msg/s figure moving while connected.
-        if self.mon.status == Status::Connected {
+        if std::iter::once(&self.tab).chain(self.tabs.iter()).any(|t| t.mon.status == Status::Connected) {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
         self.timings.frame = start.elapsed();

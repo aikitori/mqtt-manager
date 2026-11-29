@@ -45,7 +45,7 @@ pub struct Node {
     pub parent: NodeId,
     /// 0 for the root, 1 for first-level topics.
     pub depth: u16,
-    /// Sorted by name.
+    /// Sorted by name in natural order (dev2 before dev10).
     pub children: Vec<NodeId>,
     /// Messages for exactly this topic, oldest first.
     pub history: VecDeque<Entry>,
@@ -281,7 +281,7 @@ impl TopicTree {
         let pos = {
             let nodes = &self.nodes;
             let name = &*nodes[id as usize].name;
-            nodes[parent as usize].children.binary_search_by(|&c| (*nodes[c as usize].name).cmp(name))
+            nodes[parent as usize].children.binary_search_by(|&c| natural_cmp(&nodes[c as usize].name, name))
         };
         if let Ok(pos) = pos {
             self.nodes[parent as usize].children.remove(pos);
@@ -328,7 +328,7 @@ impl TopicTree {
         self.bytes += Node::cost(name, path);
         let nodes = &self.nodes;
         let siblings = &nodes[parent as usize].children;
-        let pos = siblings.binary_search_by(|&c| (*nodes[c as usize].name).cmp(name)).unwrap_or_else(|p| p);
+        let pos = siblings.binary_search_by(|&c| natural_cmp(&nodes[c as usize].name, name)).unwrap_or_else(|p| p);
         self.nodes[parent as usize].children.insert(pos, id);
         self.index.insert(path.into(), id);
         self.structure += 1;
@@ -412,6 +412,42 @@ fn compact(queue: &mut VecDeque<(NodeId, u64)>, nodes: &[Node]) {
     }
 }
 
+/// Natural order: digit runs compare by value, so `dev2 < dev10`. Ties in value
+/// (`01` vs `1`) and equal names fall back to plain byte order, keeping it total.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < x.len() && j < y.len() {
+        if x[i].is_ascii_digit() && y[j].is_ascii_digit() {
+            let (si, sj) = (i, j);
+            while i < x.len() && x[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < y.len() && y[j].is_ascii_digit() {
+                j += 1;
+            }
+            let (na, nb) = (trim_zeros(&x[si..i]), trim_zeros(&y[sj..j]));
+            let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            if x[i] != y[j] {
+                return x[i].cmp(&y[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (x.len() - i).cmp(&(y.len() - j)).then_with(|| a.cmp(b))
+}
+
+fn trim_zeros(d: &[u8]) -> &[u8] {
+    let n = d.iter().take_while(|&&c| c == b'0').count();
+    &d[n.min(d.len().saturating_sub(1))..]
+}
+
 fn contains_ignore_case(hay: &str, needle: &str) -> bool {
     let (h, n) = (hay.as_bytes(), needle.as_bytes());
     n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
@@ -465,6 +501,28 @@ mod tests {
         t.reveal(t.get("b/x").unwrap());
         t.visible_rows(&mut rows);
         assert_eq!(paths(&t, &rows), ["a", "a/y", "a/z", "b", "b/x", "c"]);
+    }
+
+    #[test]
+    fn natural_order() {
+        let mut names = vec!["dev10", "dev2", "dev1", "Dev3", "a", "dev02", "dev", "x9y10", "x9y9", "10", "9"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, ["9", "10", "Dev3", "a", "dev", "dev1", "dev02", "dev2", "dev10", "x9y9", "x9y10"]);
+        let mut t = TopicTree::new(usize::MAX);
+        for i in [10, 2, 1, 33, 3] {
+            put(&mut t, &format!("s/dev{i}"), "1", 10);
+        }
+        t.toggle(t.get("s").unwrap());
+        let mut rows = Vec::new();
+        t.visible_rows(&mut rows);
+        assert_eq!(paths(&t, &rows), ["s", "s/dev1", "s/dev2", "s/dev3", "s/dev10", "s/dev33"]);
+        // Removal finds nodes with the same comparator.
+        let per = Node::cost("s/devNN", "s/devNN") + std::mem::size_of::<Entry>() + 1;
+        let mut t = TopicTree::new(per * 4);
+        for i in [10, 2, 1, 33, 3, 7, 8] {
+            put(&mut t, &format!("s/dev{i}"), "1", 10);
+        }
+        assert_eq!(t.index.len(), t.node_count());
     }
 
     #[test]

@@ -76,6 +76,39 @@ impl Profile {
         Self { name: "Stress test (mock)".into(), host: "mock-stress".into(), ..Self::default() }
     }
 
+    /// Public test brokers, usable without an account. Anyone can publish
+    /// there, so the presets subscribe to narrow filters instead of `#`.
+    pub fn public_presets() -> Vec<Profile> {
+        vec![
+            Profile {
+                name: "Eclipse Mosquitto (test)".into(),
+                host: "test.mosquitto.org".into(),
+                port: 8886,
+                tls: true,
+                protocol: Protocol::V5,
+                topics: "$SYS/#".into(),
+                ..Self::default()
+            },
+            Profile {
+                name: "HiveMQ (public)".into(),
+                host: "broker.hivemq.com".into(),
+                port: 8883,
+                tls: true,
+                protocol: Protocol::V5,
+                topics: "test/#".into(),
+                ..Self::default()
+            },
+            Profile {
+                name: "EMQX (public)".into(),
+                host: "broker.emqx.io".into(),
+                port: 1883,
+                protocol: Protocol::V311,
+                topics: "test/#".into(),
+                ..Self::default()
+            },
+        ]
+    }
+
     /// Host "mock" or "mock-stress" runs the built-in fake broker instead of a network connection.
     pub fn is_mock(&self) -> bool {
         let h = self.host.trim();
@@ -118,6 +151,9 @@ pub struct Config {
     pub language: String,
     /// GUI font family.
     pub font: UiFont,
+    /// Profile names of the open tabs, restored on start.
+    pub tabs: Vec<String>,
+    pub active_tab: usize,
     pub profiles: Vec<Profile>,
 }
 
@@ -129,7 +165,10 @@ impl Default for Config {
             memory_mb: 512,
             language: "auto".into(),
             font: UiFont::Sans,
-            profiles: vec![Profile::mock(), Profile::stress(), Profile::default()],
+            tabs: Vec::new(),
+            active_tab: 0,
+            profiles: [vec![Profile::mock(), Profile::stress(), Profile::default()], Profile::public_presets()]
+                .concat(),
         }
     }
 }
@@ -139,6 +178,21 @@ fn path() -> Option<PathBuf> {
 }
 
 impl Config {
+    /// Profile index for a name, if it exists.
+    pub fn profile_index(&self, name: &str) -> Option<usize> {
+        self.profiles.iter().position(|p| p.name == name)
+    }
+
+    /// Adds the public test broker presets that are not there yet (by host).
+    /// Returns how many were added.
+    pub fn add_public_presets(&mut self) -> usize {
+        let missing: Vec<Profile> =
+            Profile::public_presets().into_iter().filter(|p| !self.profiles.iter().any(|q| q.host == p.host)).collect();
+        let n = missing.len();
+        self.profiles.extend(missing);
+        n
+    }
+
     pub fn load() -> Self {
         let mut config: Config = path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -180,6 +234,14 @@ mod tests {
         assert_eq!(p.filters(), ["home/#", "zigbee2mqtt/+/state", "tele/#"]);
         p.topics = "  ".into();
         assert_eq!(p.filters(), ["#"]);
+    }
+
+    #[test]
+    fn presets_are_added_once() {
+        let mut c = Config { profiles: vec![Profile::mock()], ..Config::default() };
+        assert_eq!(c.add_public_presets(), 3);
+        assert_eq!(c.add_public_presets(), 0);
+        assert_eq!(c.profile_index("HiveMQ (public)"), Some(2));
     }
 
     #[test]

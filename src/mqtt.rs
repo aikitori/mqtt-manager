@@ -173,19 +173,30 @@ struct Session {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// One runtime for all connections (tabs); started on first use.
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("mqtt")
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    })
+}
+
 pub struct Backend {
-    runtime: tokio::runtime::Runtime,
     inbox: SharedInbox,
     waker: Waker,
     session: Option<Session>,
 }
 
 impl Backend {
+    /// Cheap: no threads or connections are created until `connect`.
     pub fn new(waker: Waker) -> (Self, SharedInbox) {
-        let runtime =
-            tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("tokio runtime");
         let inbox = SharedInbox::default();
-        (Self { runtime, inbox: inbox.clone(), waker, session: None }, inbox)
+        (Self { inbox: inbox.clone(), waker, session: None }, inbox)
     }
 
     /// Starts a new generation: pending data of older connections is discarded.
@@ -205,11 +216,11 @@ impl Backend {
         let (commands, rx) = tmpsc::unbounded_channel();
         let profile = profile.clone();
         let task = if profile.is_mock() {
-            self.runtime.spawn(crate::mock::run(profile, rx, sink))
+            runtime().spawn(crate::mock::run(profile, rx, sink))
         } else if profile.protocol == Protocol::V5 {
-            self.runtime.spawn(run_v5(profile, rx, sink))
+            runtime().spawn(run_v5(profile, rx, sink))
         } else {
-            self.runtime.spawn(run_v3(profile, rx, sink))
+            runtime().spawn(run_v3(profile, rx, sink))
         };
         self.session = Some(Session { commands, task });
     }
@@ -220,7 +231,7 @@ impl Backend {
             // abort as a fallback when it hangs in a reconnect.
             drop(session.commands);
             let task = session.task;
-            self.runtime.spawn(async move {
+            runtime().spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 task.abort();
             });
