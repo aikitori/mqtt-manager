@@ -95,7 +95,8 @@ fn broker() -> &'static Ports {
         let tls = listener("v4.tls", ports.tls, "").replace(
             "next_connection_delay_ms = 1",
             &format!(
-                "next_connection_delay_ms = 1\n[v4.tls.tls]\ncertpath = \"{}\"\nkeypath = \"{}\"",
+                // Literal TOML strings: Windows paths contain backslashes.
+                "next_connection_delay_ms = 1\n[v4.tls.tls]\ncertpath = '{}'\nkeypath = '{}'",
                 cert.display(),
                 key.display()
             ),
