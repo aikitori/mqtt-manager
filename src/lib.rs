@@ -2,6 +2,7 @@
 //! profiles and the built-in mock broker. Used by the GUI and the TUI.
 
 pub mod config;
+pub mod monitor;
 pub mod mock;
 pub mod mqtt;
 pub mod payload;

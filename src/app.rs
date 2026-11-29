@@ -1,22 +1,19 @@
 //! The window: connection bar, virtualized topic tree, topic details with
 //! history, publish form, status bar with runtime numbers.
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, Key, RichText, Sense, Ui};
 
 use mqtt_manager::config::{Config, Profile};
-use mqtt_manager::mqtt::{now_ms, Backend, Incoming, SharedInbox, Status, Wake};
+use mqtt_manager::monitor::{fmt, Monitor};
+use mqtt_manager::mqtt::{Status, Wake};
 use mqtt_manager::payload::{self, View};
-use mqtt_manager::tree::{NodeId, TopicTree};
+use mqtt_manager::tree::NodeId;
 
 /// How long a node stays highlighted after a new message.
 const FLASH: Duration = Duration::from_millis(1200);
 const FRESH: Color32 = Color32::from_rgb(60, 180, 100);
-/// Window for the per-topic rate.
-const TOPIC_RATE_WINDOW_MS: i64 = 10_000;
 
 struct Sent {
     topic: String,
@@ -25,34 +22,10 @@ struct Sent {
     retain: bool,
 }
 
-/// Messages per second over the last ~2 s.
-#[derive(Default)]
-struct Rate {
-    samples: VecDeque<(Instant, u64)>,
-}
-
-impl Rate {
-    fn push(&mut self, now: Instant, total: u64) {
-        self.samples.push_back((now, total));
-        while self.samples.len() > 2 && now.duration_since(self.samples[0].0) > Duration::from_secs(2) {
-            self.samples.pop_front();
-        }
-    }
-
-    fn per_second(&self) -> f64 {
-        match (self.samples.front(), self.samples.back()) {
-            (Some(a), Some(b)) if b.0 > a.0 => (b.1 - a.1) as f64 / b.0.duration_since(a.0).as_secs_f64(),
-            _ => 0.0,
-        }
-    }
-}
-
 /// Timings of the last frame, shown in the status bar.
 #[derive(Default)]
 struct Timings {
     frame: Duration,
-    ingest: Duration,
-    batch: usize,
 }
 
 /// Automated screenshot for docs and checks (see README):
@@ -67,13 +40,7 @@ struct Screenshot {
 
 pub struct App {
     config: Config,
-    backend: Backend,
-    inbox: SharedInbox,
-    spare: Vec<Incoming>,
-    status: Status,
-    tree: TopicTree,
-    dropped: u64,
-    rate: Rate,
+    mon: Monitor,
     timings: Timings,
     filter: String,
     rows: Vec<NodeId>,
@@ -92,30 +59,7 @@ pub struct App {
     show_profiles: bool,
     edit: usize,
     notice: Option<String>,
-    connection: String,
     screenshot: Option<Screenshot>,
-}
-
-fn fmt_time(ms: i64, fmt: &str) -> String {
-    DateTime::from_timestamp_millis(ms)
-        .map(|t| t.with_timezone(&Local).format(fmt).to_string())
-        .unwrap_or_default()
-}
-
-fn fmt_bytes(b: usize) -> String {
-    match b {
-        b if b < 1024 => format!("{b} B"),
-        b if b < 1024 * 1024 => format!("{:.1} KiB", b as f64 / 1024.0),
-        b => format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)),
-    }
-}
-
-fn fmt_delta(ms: i64) -> String {
-    match ms {
-        m if m < 1000 => format!("+{m} ms"),
-        m if m < 60_000 => format!("+{:.1} s", m as f64 / 1000.0),
-        m => format!("+{:.0} min", m as f64 / 60_000.0),
-    }
 }
 
 impl App {
@@ -126,7 +70,6 @@ impl App {
             // Coalesce: one repaint per ~30 ms batch, however many messages arrive.
             Wake::Soon => ctx.request_repaint_after(Duration::from_millis(30)),
         });
-        let (backend, inbox) = Backend::new(waker);
         let mut config = Config::load();
         let screenshot = std::env::var("MQTT_MANAGER_SCREENSHOT").ok().map(|path| Screenshot {
             path,
@@ -140,16 +83,10 @@ impl App {
                 config.selected = i;
             }
         }
-        let budget = config.memory_mb << 20;
+        let mon = Monitor::new(waker, config.memory_mb << 20, config.history_limit);
         let mut app = Self {
             config,
-            backend,
-            inbox,
-            spare: Vec::new(),
-            status: Status::Disconnected,
-            tree: TopicTree::new(budget),
-            dropped: 0,
-            rate: Rate::default(),
+            mon,
             timings: Timings::default(),
             filter: String::new(),
             rows: Vec::new(),
@@ -167,7 +104,6 @@ impl App {
             show_profiles: false,
             edit: 0,
             notice: None,
-            connection: String::new(),
             screenshot,
         };
         if app.screenshot.is_some() {
@@ -181,46 +117,30 @@ impl App {
     }
 
     fn clear(&mut self) {
-        self.tree.budget = self.config.memory_mb << 20;
-        self.tree.clear();
+        self.mon.clear();
         self.selected = None;
         self.history_sel = None;
         self.rendered = None;
         self.rows_key = None;
-        self.rate = Rate::default();
     }
 
     fn connect(&mut self) {
         self.clear();
-        self.dropped = 0;
         let profile = self.profile().clone();
-        self.connection = if profile.is_mock() {
-            format!("{} · Filter {}", profile.host.trim(), profile.filters().join(" "))
-        } else {
-            format!(
-                "{}{}:{} · Sub-QoS {} · Filter {}",
-                if profile.tls { "mqtts://" } else { "mqtt://" },
-                profile.host.trim(),
-                profile.port,
-                profile.qos,
-                profile.filters().join(" ")
-            )
-        };
-        self.backend.connect(&profile);
-        self.status = Status::Connecting;
+        self.mon.connect(&profile);
         if self.screenshot.is_none() {
             self.save_config();
         }
     }
 
     fn disconnect(&mut self) {
-        self.backend.disconnect();
-        self.status = Status::Disconnected;
+        self.mon.disconnect();
     }
 
     fn save_config(&mut self) {
         self.config.sanitize();
-        self.tree.budget = self.config.memory_mb << 20;
+        self.mon.tree.budget = self.config.memory_mb << 20;
+        self.mon.history_limit = self.config.history_limit;
         self.notice = self.config.save().err().map(|e| format!("Konfiguration nicht gespeichert: {e}"));
     }
 
@@ -231,35 +151,9 @@ impl App {
         }
     }
 
-    /// Takes everything the network side collected since the last frame.
-    fn ingest(&mut self) {
-        let start = Instant::now();
-        let mut batch = std::mem::take(&mut self.spare);
-        let status = {
-            let mut inbox = self.inbox.lock().expect("inbox");
-            std::mem::swap(&mut inbox.messages, &mut batch);
-            self.dropped = inbox.dropped;
-            inbox.status.take()
-        };
-        if let Some(s) = status {
-            self.status = s;
-        }
-        let limit = self.config.history_limit;
-        let n = batch.len();
-        for m in batch.drain(..) {
-            self.tree.insert(&m.topic, m.payload, m.qos, m.retain, m.time_ms, start, limit);
-        }
-        self.spare = batch;
-        if n > 0 || self.timings.batch > 0 {
-            self.timings.ingest = start.elapsed();
-            self.timings.batch = n;
-        }
-        self.rate.push(start, self.tree.messages);
-    }
-
     fn publish(&mut self) {
         let topic = self.pub_topic.trim().to_owned();
-        let sent = self.backend.publish(
+        let sent = self.mon.publish(
             topic.clone(),
             self.pub_payload.clone().into_bytes(),
             self.pub_qos,
@@ -280,7 +174,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let active = self.status != Status::Disconnected;
+            let active = self.mon.status != Status::Disconnected;
             let name = self.profile().name.clone();
             ui.add_enabled_ui(!active, |ui| {
                 egui::ComboBox::from_id_salt("profile").selected_text(name).show_ui(ui, |ui| {
@@ -297,7 +191,7 @@ impl App {
                 self.connect();
             }
 
-            let (text, color) = match &self.status {
+            let (text, color) = match &self.mon.status {
                 Status::Disconnected => ("getrennt".to_owned(), ui.visuals().weak_text_color()),
                 Status::Connecting => ("verbinde …".to_owned(), Color32::from_rgb(210, 160, 30)),
                 Status::Connected => ("verbunden".to_owned(), FRESH),
@@ -305,7 +199,7 @@ impl App {
             };
             ui.label(RichText::new(text).color(color));
             if active {
-                ui.label(RichText::new(&self.connection).monospace().weak());
+                ui.label(RichText::new(&self.mon.connection).monospace().weak());
             }
             if let Some(n) = &self.notice {
                 let warn = ui.visuals().warn_fg_color;
@@ -326,16 +220,16 @@ impl App {
 
     fn status_bar(&self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let t = &self.tree;
+            let t = &self.mon.tree;
             let mut parts = vec![
                 format!("{} Topics", t.topics),
                 format!("{} Knoten", t.node_count()),
                 format!("{} Nachrichten", t.messages),
-                format!("{:.0} msg/s", self.rate.per_second()),
-                format!("Speicher {} / {}", fmt_bytes(t.bytes), fmt_bytes(t.budget)),
+                format!("{:.0} msg/s", self.mon.rate()),
+                format!("Speicher {} / {}", fmt::bytes(t.bytes), fmt::bytes(t.budget)),
             ];
-            if self.dropped > 0 {
-                parts.push(format!("{} verworfen (UI zu langsam)", self.dropped));
+            if self.mon.dropped > 0 {
+                parts.push(format!("{} verworfen (UI zu langsam)", self.mon.dropped));
             }
             ui.label(RichText::new(parts.join("  ·  ")).monospace().small());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -343,8 +237,8 @@ impl App {
                     RichText::new(format!(
                         "Frame {:.1} ms · Ingest {} msg in {:.2} ms",
                         self.timings.frame.as_secs_f64() * 1000.0,
-                        self.timings.batch,
-                        self.timings.ingest.as_secs_f64() * 1000.0
+                        self.mon.ingest_batch,
+                        self.mon.ingest_time.as_secs_f64() * 1000.0
                     ))
                     .monospace()
                     .small()
@@ -358,12 +252,12 @@ impl App {
         let filter = self.filter.trim();
         // In filter mode new messages on new topics can add rows; in tree mode
         // only structural changes (new nodes, expand/collapse) can.
-        let key = (self.tree.structure, if filter.is_empty() { 0 } else { self.tree.topics }, filter.to_owned());
+        let key = (self.mon.tree.structure, if filter.is_empty() { 0 } else { self.mon.tree.topics }, filter.to_owned());
         if self.rows_key.as_ref() != Some(&key) {
             if filter.is_empty() {
-                self.tree.visible_rows(&mut self.rows);
+                self.mon.tree.visible_rows(&mut self.rows);
             } else {
-                self.tree.matching(filter, &mut self.rows);
+                self.mon.tree.matching(filter, &mut self.rows);
             }
             self.rows_key = Some(key);
         }
@@ -394,7 +288,7 @@ impl App {
             }
             Some(p) => {
                 let id = self.rows[p];
-                let node = self.tree.node(id);
+                let node = self.mon.tree.node(id);
                 if up && p > 0 {
                     self.select(self.rows[p - 1]);
                     self.scroll_to = Some(p - 1);
@@ -402,10 +296,10 @@ impl App {
                     self.select(self.rows[p + 1]);
                     self.scroll_to = Some(p + 1);
                 } else if !flat && right && !node.children.is_empty() && !node.expanded {
-                    self.tree.toggle(id);
+                    self.mon.tree.toggle(id);
                 } else if !flat && left {
                     if node.expanded {
-                        self.tree.toggle(id);
+                        self.mon.tree.toggle(id);
                     } else if node.depth > 1 {
                         let parent = node.parent;
                         self.select(parent);
@@ -426,10 +320,10 @@ impl App {
                     .desired_width(ui.available_width() - 90.0),
             );
             if ui.small_button("+").on_hover_text("Alle aufklappen").clicked() {
-                self.tree.set_expanded_all(true);
+                self.mon.tree.set_expanded_all(true);
             }
             if ui.small_button("−").on_hover_text("Alle zuklappen").clicked() {
-                self.tree.set_expanded_all(false);
+                self.mon.tree.set_expanded_all(false);
             }
         });
         ui.separator();
@@ -438,7 +332,7 @@ impl App {
         self.refresh_rows();
 
         if self.rows.is_empty() {
-            let text = if self.tree.node_count() == 0 { "Noch keine Nachrichten." } else { "Kein Topic passt." };
+            let text = if self.mon.tree.node_count() == 0 { "Noch keine Nachrichten." } else { "Kein Topic passt." };
             ui.label(RichText::new(text).weak());
             return;
         }
@@ -460,7 +354,7 @@ impl App {
         // Only the rows on screen are laid out.
         area.show_rows(ui, row_h, self.rows.len(), |ui, range| {
             for &id in &self.rows[range] {
-                let node = self.tree.node(id);
+                let node = self.mon.tree.node(id);
                 let fresh = node.touched.is_some_and(|t| now.duration_since(t) < FLASH);
                 let has_children = !node.children.is_empty();
                 let expanded = node.expanded;
@@ -499,19 +393,19 @@ impl App {
                     }
                     ui.label(RichText::new(count.to_string()).small().weak());
                     if has_messages {
-                        let preview = self.tree.preview(id, 48);
+                        let preview = self.mon.tree.preview(id, 48);
                         ui.label(RichText::new(preview).monospace().weak());
                     }
                 });
             }
         });
         if let Some(id) = toggle {
-            self.tree.toggle(id);
+            self.mon.tree.toggle(id);
         }
         if let Some(id) = picked {
             self.select(id);
             if flat {
-                self.tree.reveal(id);
+                self.mon.tree.reveal(id);
             }
         }
         if flashing {
@@ -526,7 +420,7 @@ impl App {
             });
             return;
         };
-        let path = self.tree.node(id).path.to_string();
+        let path = self.mon.tree.node(id).path.to_string();
         ui.horizontal(|ui| {
             ui.heading(RichText::new(&path).monospace());
             if ui.small_button("Kopieren").clicked() {
@@ -537,7 +431,7 @@ impl App {
             }
         });
 
-        let node = self.tree.node(id);
+        let node = self.mon.tree.node(id);
         let Some(newest) = node.last() else {
             ui.label(format!(
                 "Keine eigenen Nachrichten · {} Nachrichten in {} direkten Unter-Topics",
@@ -549,18 +443,15 @@ impl App {
         let msg = self.history_sel.and_then(|s| node.entry(s)).unwrap_or(newest);
 
         // Topic numbers
-        let stored: usize = node.history.iter().map(|e| e.payload.len()).sum();
-        let since = now_ms() - TOPIC_RATE_WINDOW_MS;
-        let recent = node.history.len() - node.history.partition_point(|e| e.time_ms < since);
-        let first = node.history.front().map(|e| e.time_ms).unwrap_or(0);
+        let stats = self.mon.topic_stats(id);
         ui.label(
             RichText::new(format!(
                 "{} empfangen · {} gespeichert ({} Payload) · {:.1} msg/s (10 s) · ältester {}",
                 node.count,
                 node.history.len(),
-                fmt_bytes(stored),
-                recent as f64 * 1000.0 / TOPIC_RATE_WINDOW_MS as f64,
-                fmt_time(first, "%H:%M:%S"),
+                fmt::bytes(stats.payload_bytes),
+                stats.rate,
+                fmt::time(stats.oldest_ms.unwrap_or(0), "%H:%M:%S"),
             ))
             .monospace()
             .small()
@@ -580,17 +471,13 @@ impl App {
 
         // Selected message numbers
         let prev = node.history.binary_search_by_key(&msg.seq, |e| e.seq).ok().and_then(|i| i.checked_sub(1));
-        let delta = prev.map(|i| fmt_delta(msg.time_ms - node.history[i].time_ms)).unwrap_or_else(|| "–".into());
-        let kind = match std::str::from_utf8(&msg.payload) {
-            Ok(s) if serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok() && !msg.payload.is_empty() => "JSON",
-            Ok(_) => "UTF-8",
-            Err(_) => "binär",
-        };
+        let delta = prev.map(|i| fmt::delta(msg.time_ms - node.history[i].time_ms)).unwrap_or_else(|| "–".into());
+        let kind = fmt::kind(&msg.payload);
         ui.label(
             RichText::new(format!(
                 "#{}  {}  Δ {}  ·  QoS {}  ·  {}  ·  {} B  ·  {}",
                 msg.seq,
-                fmt_time(msg.time_ms, "%Y-%m-%d %H:%M:%S%.3f"),
+                fmt::time(msg.time_ms, "%Y-%m-%d %H:%M:%S%.3f"),
                 delta,
                 msg.qos,
                 if msg.retain { "retain" } else { "no retain" },
@@ -627,11 +514,11 @@ impl App {
             for i in range {
                 let idx = n - 1 - i; // newest first
                 let m = &node.history[idx];
-                let delta = if idx > 0 { fmt_delta(m.time_ms - node.history[idx - 1].time_ms) } else { String::new() };
+                let delta = if idx > 0 { fmt::delta(m.time_ms - node.history[idx - 1].time_ms) } else { String::new() };
                 let line = format!(
                     "{:>8}  {:<12}  {:>9}  {} {}  {:>7}  {}",
                     m.seq,
-                    fmt_time(m.time_ms, "%H:%M:%S%.3f"),
+                    fmt::time(m.time_ms, "%H:%M:%S%.3f"),
                     delta,
                     m.qos,
                     if m.retain { "R" } else { "·" },
@@ -675,7 +562,7 @@ impl App {
             ui.checkbox(&mut self.pub_retain, "Retain");
             let topic = self.pub_topic.trim();
             let topic_ok = !topic.is_empty() && !topic.contains(['+', '#']);
-            let can = topic_ok && self.status == Status::Connected;
+            let can = topic_ok && self.mon.status == Status::Connected;
             let hint = if !topic_ok {
                 "Topic fehlt oder enthält + / #"
             } else if !can {
@@ -821,8 +708,8 @@ impl App {
             shot.stage = 1;
             let select = shot.select.clone();
             self.show_profiles = shot.profiles;
-            self.tree.set_expanded_all(true);
-            if let Some(id) = select.and_then(|t| self.tree.get(&t)) {
+            self.mon.tree.set_expanded_all(true);
+            if let Some(id) = select.and_then(|t| self.mon.tree.get(&t)) {
                 self.select(id);
             }
         } else if shot.stage == 1 && elapsed > Duration::from_millis(4000) {
@@ -853,7 +740,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let start = Instant::now();
-        self.ingest();
+        self.mon.ingest();
         self.drive_screenshot(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -874,7 +761,7 @@ impl eframe::App for App {
             self.profiles_window(ctx);
         }
         // Keep the msg/s figure moving while connected.
-        if self.status == Status::Connected {
+        if self.mon.status == Status::Connected {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
         self.timings.frame = start.elapsed();

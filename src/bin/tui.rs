@@ -1,0 +1,895 @@
+//! Terminal frontend: same core as the GUI, keyboard driven, works over SSH.
+
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mqtt_manager::config::{Config, Profile};
+use mqtt_manager::monitor::{fmt, Monitor};
+use mqtt_manager::mqtt::Status;
+use mqtt_manager::payload::{self, View};
+use mqtt_manager::tree::NodeId;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+
+/// Redraw at most every 50 ms; new messages are ingested once per frame.
+const FRAME: Duration = Duration::from_millis(50);
+/// Redraw at least this often while idle (rates, fading highlights).
+const IDLE_REDRAW: Duration = Duration::from_millis(500);
+const FLASH: Duration = Duration::from_millis(1200);
+
+const USAGE: &str = "\
+mqtt-manager-tui – MQTT im Terminal
+
+Aufruf:
+  mqtt-manager-tui [Optionen]
+
+Optionen:
+  -p, --profile NAME   Profil aus config.toml (Name oder Host), z. B. mock, mock-stress
+  -H, --host HOST      Ad-hoc-Verbindung statt Profil
+  -P, --port PORT      Port (Standard 1883, mit --tls 8883)
+  -t, --topic FILTER   Abo-Filter, mehrfach möglich (Standard #)
+  -u, --user NAME      Benutzer; Passwort aus MQTT_PASSWORD
+  -q, --qos 0|1|2      Abo-QoS (Standard 0)
+      --tls            TLS mit System-Zertifikaten
+  -h, --help           Diese Hilfe
+
+Ohne Optionen wird das zuletzt gewählte Profil verbunden. Taste ? zeigt die Tastenbelegung.";
+
+const KEYS: &[(&str, &str)] = &[
+    ("↑↓ / j k", "bewegen im aktiven Bereich"),
+    ("← → / h l", "zuklappen / aufklappen, links: zum Eltern-Topic"),
+    ("Enter / Leertaste", "auf- und zuklappen"),
+    ("Tab / Shift+Tab", "Bereich wechseln: Topics, Verlauf, Payload"),
+    ("PgUp PgDn g G", "seitenweise, Anfang, Ende"),
+    ("/", "Topics filtern (Esc löscht den Filter)"),
+    ("+ / -", "alle auf- / zuklappen"),
+    ("v", "Ansicht: Auto, Text, JSON, Hex"),
+    ("L", "Live: immer die neueste Nachricht"),
+    ("p", "Senden (Topic vorbelegt)"),
+    ("y / Y", "Topic / Payload kopieren (OSC 52)"),
+    ("c", "verbinden / trennen"),
+    ("n / N", "nächstes / voriges Profil (getrennt)"),
+    ("x", "Baum und Verlauf leeren"),
+    ("q / Strg+C", "beenden"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    Tree,
+    History,
+    Payload,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Normal,
+    Filter,
+    Publish,
+    Help,
+}
+
+struct PublishForm {
+    topic: String,
+    payload: String,
+    qos: u8,
+    retain: bool,
+    field: usize,
+}
+
+struct Tui {
+    config: Config,
+    profile: Profile,
+    mon: Monitor,
+    rows: Vec<NodeId>,
+    rows_key: Option<(u64, usize, String)>,
+    selected: Option<NodeId>,
+    tree_offset: usize,
+    history_sel: Option<u64>,
+    history_offset: usize,
+    payload_scroll: u16,
+    view: View,
+    rendered: Option<(u64, View, String)>,
+    filter: String,
+    focus: Focus,
+    mode: Mode,
+    form: PublishForm,
+    notice: Option<String>,
+    draw_time: Duration,
+    /// Heights of the panes from the last draw, for paging.
+    tree_height: usize,
+    history_height: usize,
+    quit: bool,
+}
+
+fn parse_args(config: &mut Config) -> Result<Profile, String> {
+    let mut args = std::env::args().skip(1);
+    let mut profile_name = None;
+    let mut adhoc = Profile { name: "ad hoc".into(), ..Profile::default() };
+    let mut host = None;
+    let mut port = None;
+    let mut topics = Vec::new();
+    let mut qos = None;
+    while let Some(a) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{a} braucht einen Wert"));
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "-p" | "--profile" => profile_name = Some(value()?),
+            "-H" | "--host" => host = Some(value()?),
+            "-P" | "--port" => port = Some(value()?.parse::<u16>().map_err(|e| format!("--port: {e}"))?),
+            "-t" | "--topic" => topics.push(value()?),
+            "-u" | "--user" => adhoc.username = value()?,
+            "-q" | "--qos" => qos = Some(value()?.parse::<u8>().map_err(|e| format!("--qos: {e}"))?.min(2)),
+            "--tls" => adhoc.tls = true,
+            other => return Err(format!("unbekannte Option {other}, siehe --help")),
+        }
+    }
+    let mut profile = if let Some(h) = host {
+        adhoc.host = h;
+        adhoc.port = port.unwrap_or(if adhoc.tls { 8883 } else { 1883 });
+        adhoc.password = std::env::var("MQTT_PASSWORD").unwrap_or_default();
+        adhoc
+    } else {
+        if let Some(name) = profile_name {
+            let i = config
+                .profiles
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(&name) || p.host.eq_ignore_ascii_case(&name))
+                .ok_or_else(|| {
+                    let names: Vec<&str> = config.profiles.iter().map(|p| p.name.as_str()).collect();
+                    format!("Profil „{name}“ nicht gefunden. Vorhanden: {}", names.join(", "))
+                })?;
+            config.selected = i;
+        }
+        let mut p = config.profiles[config.selected].clone();
+        if let Some(port) = port {
+            p.port = port;
+        }
+        p
+    };
+    if !topics.is_empty() {
+        profile.topics = topics.join(" ");
+    }
+    if let Some(q) = qos {
+        profile.qos = q;
+    }
+    Ok(profile)
+}
+
+/// Copies text to the terminal's clipboard (works over SSH in most terminals).
+fn osc52(text: &str) {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(text.len() * 4 / 3 + 16);
+    for chunk in text.as_bytes().chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "\x1b]52;c;{out}\x07");
+    let _ = stdout.flush();
+}
+
+impl Tui {
+    fn new(config: Config, profile: Profile) -> Self {
+        let mon = Monitor::new(Arc::new(|_| {}), config.memory_mb << 20, config.history_limit);
+        Self {
+            config,
+            profile,
+            mon,
+            rows: Vec::new(),
+            rows_key: None,
+            selected: None,
+            tree_offset: 0,
+            history_sel: None,
+            history_offset: 0,
+            payload_scroll: 0,
+            view: View::Auto,
+            rendered: None,
+            filter: String::new(),
+            focus: Focus::Tree,
+            mode: Mode::Normal,
+            form: PublishForm { topic: String::new(), payload: String::new(), qos: 0, retain: false, field: 0 },
+            notice: None,
+            draw_time: Duration::ZERO,
+            tree_height: 10,
+            history_height: 10,
+            quit: false,
+        }
+    }
+
+    fn connect(&mut self) {
+        self.selected = None;
+        self.history_sel = None;
+        self.rendered = None;
+        self.rows_key = None;
+        self.mon.connect(&self.profile);
+    }
+
+    fn select(&mut self, id: NodeId) {
+        if self.selected != Some(id) {
+            self.selected = Some(id);
+            self.history_sel = None;
+            self.history_offset = 0;
+            self.payload_scroll = 0;
+        }
+    }
+
+    fn refresh_rows(&mut self) {
+        let filter = self.filter.trim();
+        let key = (self.mon.tree.structure, if filter.is_empty() { 0 } else { self.mon.tree.topics }, filter.to_owned());
+        if self.rows_key.as_ref() != Some(&key) {
+            if filter.is_empty() {
+                self.mon.tree.visible_rows(&mut self.rows);
+            } else {
+                self.mon.tree.matching(filter, &mut self.rows);
+            }
+            self.rows_key = Some(key);
+        }
+    }
+
+    fn flat(&self) -> bool {
+        !self.filter.trim().is_empty()
+    }
+
+    // ---- keys ------------------------------------------------------------
+
+    fn key(&mut self, k: KeyEvent) {
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        match self.mode {
+            Mode::Help => self.mode = Mode::Normal,
+            Mode::Filter => self.key_filter(k),
+            Mode::Publish => self.key_publish(k),
+            Mode::Normal => self.key_normal(k),
+        }
+    }
+
+    fn key_filter(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => {
+                self.filter.clear();
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Enter | KeyCode::Down | KeyCode::Tab => self.mode = Mode::Normal,
+            KeyCode::Backspace => {
+                self.filter.pop();
+            }
+            KeyCode::Char(c) => self.filter.push(c),
+            _ => {}
+        }
+        self.tree_offset = 0;
+    }
+
+    fn key_publish(&mut self, k: KeyEvent) {
+        let f = &mut self.form;
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Tab => f.field = (f.field + 1) % 4,
+            KeyCode::BackTab => f.field = (f.field + 3) % 4,
+            KeyCode::Enter => self.send(),
+            KeyCode::Char('j') if ctrl && f.field == 1 => f.payload.push('\n'),
+            KeyCode::Char('u') if ctrl => match f.field {
+                0 => f.topic.clear(),
+                1 => f.payload.clear(),
+                _ => {}
+            },
+            KeyCode::Backspace => match f.field {
+                0 => {
+                    f.topic.pop();
+                }
+                1 => {
+                    f.payload.pop();
+                }
+                _ => {}
+            },
+            KeyCode::Left if f.field == 2 => f.qos = f.qos.saturating_sub(1),
+            KeyCode::Right if f.field == 2 => f.qos = (f.qos + 1).min(2),
+            KeyCode::Char(c) => match f.field {
+                0 => f.topic.push(c),
+                1 => f.payload.push(c),
+                2 if ('0'..='2').contains(&c) => f.qos = c as u8 - b'0',
+                3 if c == ' ' => f.retain = !f.retain,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn send(&mut self) {
+        let topic = self.form.topic.trim().to_owned();
+        if topic.is_empty() || topic.contains(['+', '#']) {
+            self.notice = Some("Topic fehlt oder enthält + / #".into());
+        } else if self.mon.status != Status::Connected {
+            self.notice = Some("Nicht verbunden".into());
+        } else if self.mon.publish(topic.clone(), self.form.payload.clone().into_bytes(), self.form.qos, self.form.retain)
+        {
+            self.notice = Some(format!("gesendet: {topic} ({} B)", self.form.payload.len()));
+        }
+    }
+
+    fn key_normal(&mut self, k: KeyEvent) {
+        self.notice = None;
+        match k.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('/') => {
+                self.mode = Mode::Filter;
+                self.focus = Focus::Tree;
+            }
+            KeyCode::Esc if !self.filter.is_empty() => self.filter.clear(),
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Focus::Tree => Focus::History,
+                    Focus::History => Focus::Payload,
+                    Focus::Payload => Focus::Tree,
+                }
+            }
+            KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Tree => Focus::Payload,
+                    Focus::History => Focus::Tree,
+                    Focus::Payload => Focus::History,
+                }
+            }
+            KeyCode::Char('v') => {
+                self.view = match self.view {
+                    View::Auto => View::Text,
+                    View::Text => View::Json,
+                    View::Json => View::Hex,
+                    View::Hex => View::Auto,
+                };
+                self.payload_scroll = 0;
+            }
+            KeyCode::Char('L') => {
+                self.history_sel = None;
+                self.history_offset = 0;
+            }
+            KeyCode::Char('p') => {
+                if let Some(id) = self.selected {
+                    self.form.topic = self.mon.tree.node(id).path.to_string();
+                }
+                self.form.field = if self.form.topic.is_empty() { 0 } else { 1 };
+                self.mode = Mode::Publish;
+            }
+            KeyCode::Char('y') => {
+                if let Some(id) = self.selected {
+                    osc52(&self.mon.tree.node(id).path);
+                    self.notice = Some("Topic kopiert".into());
+                }
+            }
+            KeyCode::Char('Y') => {
+                if let Some(e) = self.current_entry() {
+                    let text = String::from_utf8_lossy(&e.payload).into_owned();
+                    osc52(&text);
+                    self.notice = Some(format!("Payload kopiert ({} B)", text.len()));
+                }
+            }
+            KeyCode::Char('c') => {
+                if self.mon.active() {
+                    self.mon.disconnect();
+                } else {
+                    self.connect();
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') if !self.mon.active() => {
+                let n = self.config.profiles.len();
+                let step = if k.code == KeyCode::Char('n') { 1 } else { n - 1 };
+                self.config.selected = (self.config.selected + step) % n;
+                self.profile = self.config.profiles[self.config.selected].clone();
+            }
+            KeyCode::Char('x') => {
+                self.mon.clear();
+                self.selected = None;
+                self.history_sel = None;
+                self.rendered = None;
+            }
+            KeyCode::Char('+') => self.mon.tree.set_expanded_all(true),
+            KeyCode::Char('-') => self.mon.tree.set_expanded_all(false),
+            _ => match self.focus {
+                Focus::Tree => self.key_tree(k),
+                Focus::History => self.key_history(k),
+                Focus::Payload => self.key_payload(k),
+            },
+        }
+    }
+
+    fn key_tree(&mut self, k: KeyEvent) {
+        self.refresh_rows();
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() - 1;
+        let pos = self.selected.and_then(|s| self.rows.iter().position(|&r| r == s));
+        let page = self.tree_height.max(1);
+        let target = match (k.code, pos) {
+            (KeyCode::Up | KeyCode::Char('k'), Some(p)) => Some(p.saturating_sub(1)),
+            (KeyCode::Down | KeyCode::Char('j'), Some(p)) => Some((p + 1).min(last)),
+            (KeyCode::PageUp, Some(p)) => Some(p.saturating_sub(page)),
+            (KeyCode::PageDown, Some(p)) => Some((p + page).min(last)),
+            (KeyCode::Home | KeyCode::Char('g'), _) => Some(0),
+            (KeyCode::End | KeyCode::Char('G'), _) => Some(last),
+            (KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') | KeyCode::PageUp | KeyCode::PageDown, None) => {
+                Some(0)
+            }
+            _ => None,
+        };
+        if let Some(t) = target {
+            self.select(self.rows[t]);
+            return;
+        }
+        let Some(p) = pos else { return };
+        let id = self.rows[p];
+        let node = self.mon.tree.node(id);
+        let flat = self.flat();
+        match k.code {
+            KeyCode::Right | KeyCode::Char('l') if !flat && !node.children.is_empty() && !node.expanded => {
+                self.mon.tree.toggle(id)
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if !flat && !node.children.is_empty() => self.mon.tree.toggle(id),
+            KeyCode::Enter if flat => {
+                // Leave the filter and show the topic in the tree.
+                self.filter.clear();
+                self.mon.tree.reveal(id);
+            }
+            KeyCode::Left | KeyCode::Char('h') if !flat => {
+                if node.expanded && !node.children.is_empty() {
+                    self.mon.tree.toggle(id);
+                } else if node.depth > 1 {
+                    let parent = node.parent;
+                    self.select(parent);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key_history(&mut self, k: KeyEvent) {
+        let Some(id) = self.selected else { return };
+        let node = self.mon.tree.node(id);
+        let n = node.history.len();
+        if n == 0 {
+            return;
+        }
+        // Index counted from the newest entry.
+        let cur = self
+            .history_sel
+            .and_then(|s| node.history.binary_search_by_key(&s, |e| e.seq).ok())
+            .map(|i| n - 1 - i)
+            .unwrap_or(0);
+        let page = self.history_height.max(1);
+        let next = match k.code {
+            KeyCode::Up | KeyCode::Char('k') => cur.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => (cur + 1).min(n - 1),
+            KeyCode::PageUp => cur.saturating_sub(page),
+            KeyCode::PageDown => (cur + page).min(n - 1),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => n - 1,
+            _ => return,
+        };
+        self.history_sel = Some(node.history[n - 1 - next].seq);
+        self.payload_scroll = 0;
+    }
+
+    fn key_payload(&mut self, k: KeyEvent) {
+        let s = &mut self.payload_scroll;
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => *s = s.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => *s = s.saturating_add(1),
+            KeyCode::PageUp => *s = s.saturating_sub(20),
+            KeyCode::PageDown => *s = s.saturating_add(20),
+            KeyCode::Home | KeyCode::Char('g') => *s = 0,
+            _ => {}
+        }
+    }
+
+    fn current_entry(&self) -> Option<&mqtt_manager::tree::Entry> {
+        let node = self.mon.tree.node(self.selected?);
+        self.history_sel.and_then(|s| node.entry(s)).or_else(|| node.last())
+    }
+
+    // ---- drawing ---------------------------------------------------------
+
+    fn draw(&mut self, f: &mut Frame) {
+        let [top, main, bottom] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
+        let [left, right] = Layout::horizontal([Constraint::Percentage(42), Constraint::Min(0)]).areas(main);
+        let [info, body, history] =
+            Layout::vertical([Constraint::Length(4), Constraint::Percentage(45), Constraint::Min(4)]).areas(right);
+
+        self.draw_top(f, top);
+        self.draw_tree(f, left);
+        self.draw_details(f, info, body, history);
+        self.draw_status(f, bottom);
+        match self.mode {
+            Mode::Publish => self.draw_publish(f),
+            Mode::Help => draw_help(f),
+            _ => {}
+        }
+    }
+
+    fn pane(&self, title: String, focus: Focus) -> Block<'static> {
+        let style = if self.focus == focus && self.mode == Mode::Normal {
+            Style::new().fg(Color::Cyan)
+        } else {
+            Style::new().fg(Color::DarkGray)
+        };
+        Block::bordered().border_style(style).title(title)
+    }
+
+    fn draw_top(&self, f: &mut Frame, area: Rect) {
+        let (status, color) = match &self.mon.status {
+            Status::Disconnected => ("getrennt".to_string(), Color::DarkGray),
+            Status::Connecting => ("verbinde …".to_string(), Color::Yellow),
+            Status::Connected => ("verbunden".to_string(), Color::Green),
+            Status::Error(e) => (format!("Fehler: {e}"), Color::Red),
+        };
+        let mut spans = vec![
+            Span::styled(format!(" {} ", self.profile.name), Style::new().bold().reversed()),
+            Span::raw(" "),
+            Span::styled(status, Style::new().fg(color).bold()),
+        ];
+        if self.mon.active() {
+            spans.push(Span::styled(format!("  {}", self.mon.connection), Style::new().fg(Color::DarkGray)));
+        } else {
+            spans.push(Span::styled("  c verbinden · n/N Profil", Style::new().fg(Color::DarkGray)));
+        }
+        if let Some(n) = &self.notice {
+            spans.push(Span::styled(format!("  {n}"), Style::new().fg(Color::Yellow)));
+        }
+        f.render_widget(Line::from(spans), area);
+    }
+
+    fn draw_tree(&mut self, f: &mut Frame, area: Rect) {
+        self.refresh_rows();
+        let flat = self.flat();
+        let title = if self.mode == Mode::Filter || flat {
+            format!(" Filter: {}{} ({}) ", self.filter, if self.mode == Mode::Filter { "▏" } else { "" }, self.rows.len())
+        } else {
+            format!(" Topics ({}) ", self.mon.tree.topics)
+        };
+        let block = self.pane(title, Focus::Tree);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let h = inner.height as usize;
+        self.tree_height = h;
+        if self.rows.is_empty() {
+            let text = if self.mon.tree.node_count() == 0 { "Noch keine Nachrichten." } else { "Kein Topic passt." };
+            f.render_widget(Paragraph::new(text).fg(Color::DarkGray), inner);
+            return;
+        }
+
+        // Keep the selection on screen; only the visible slice is built.
+        if let Some(p) = self.selected.and_then(|s| self.rows.iter().position(|&r| r == s)) {
+            if p < self.tree_offset {
+                self.tree_offset = p;
+            } else if p >= self.tree_offset + h {
+                self.tree_offset = p + 1 - h;
+            }
+        }
+        self.tree_offset = self.tree_offset.min(self.rows.len().saturating_sub(h));
+
+        let now = Instant::now();
+        let end = (self.tree_offset + h).min(self.rows.len());
+        let mut lines = Vec::with_capacity(h);
+        for i in self.tree_offset..end {
+            let id = self.rows[i];
+            let node = self.mon.tree.node(id);
+            let fresh = node.touched.is_some_and(|t| now.duration_since(t) < FLASH);
+            let has_children = !node.children.is_empty();
+            let count = if has_children { node.total } else { node.count };
+            let has_messages = node.count > 0;
+            let mut spans = Vec::with_capacity(5);
+            if !flat {
+                let marker = match (has_children, node.expanded) {
+                    (false, _) => "  ",
+                    (true, true) => "▾ ",
+                    (true, false) => "▸ ",
+                };
+                spans.push(Span::raw(format!("{}{marker}", "  ".repeat(node.depth.saturating_sub(1) as usize))));
+            }
+            let label = if flat { &*node.path } else { &*node.name };
+            let mut style = Style::new();
+            if has_messages {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if fresh {
+                style = style.fg(Color::Green);
+            }
+            spans.push(Span::styled(if label.is_empty() { "(leer)".to_string() } else { label.to_string() }, style));
+            spans.push(Span::styled(format!(" {count}"), Style::new().fg(Color::DarkGray)));
+            let mut line_style = Style::new();
+            if self.selected == Some(id) {
+                line_style = if self.focus == Focus::Tree {
+                    Style::new().bg(Color::Indexed(24))
+                } else {
+                    Style::new().bg(Color::Indexed(237))
+                };
+            }
+            if has_messages {
+                let preview = self.mon.tree.preview(id, 60).to_string();
+                spans.push(Span::styled(format!(" {preview}"), Style::new().fg(Color::Gray)));
+            }
+            lines.push(Line::from(spans).style(line_style));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_details(&mut self, f: &mut Frame, info: Rect, body: Rect, history: Rect) {
+        let Some(id) = self.selected else {
+            let block = self.pane(" Details ".into(), Focus::Payload);
+            let text = Text::from(vec![
+                Line::from("Links ein Topic wählen: ↑↓ und Enter, / filtert, ? zeigt alle Tasten."),
+                Line::from(""),
+                Line::from(format!("Konfiguration: {} Profile", self.config.profiles.len())).fg(Color::DarkGray),
+            ]);
+            f.render_widget(Paragraph::new(text).block(block), info.union(body).union(history));
+            return;
+        };
+        let stats = self.mon.topic_stats(id);
+        let node = self.mon.tree.node(id);
+        let path = node.path.to_string();
+
+        let Some(newest) = node.last() else {
+            let block = Block::bordered().title(format!(" {path} "));
+            let text = format!(
+                "Keine eigenen Nachrichten · {} Nachrichten in {} direkten Unter-Topics",
+                node.total,
+                node.children.len()
+            );
+            f.render_widget(Paragraph::new(text).block(block), info.union(body).union(history));
+            return;
+        };
+        let msg = self.history_sel.and_then(|s| node.entry(s)).unwrap_or(newest);
+        let idx = node.history.binary_search_by_key(&msg.seq, |e| e.seq).unwrap_or(0);
+        let delta = idx.checked_sub(1).map(|i| fmt::delta(msg.time_ms - node.history[i].time_ms));
+
+        let dim = Style::new().fg(Color::DarkGray);
+        let info_lines = vec![
+            Line::from(vec![
+                Span::raw(format!("{} empfangen", node.count)),
+                Span::styled(
+                    format!(
+                        " · {} gespeichert ({} Payload) · {:.1} msg/s (10 s) · ältester {}",
+                        node.history.len(),
+                        fmt::bytes(stats.payload_bytes),
+                        stats.rate,
+                        fmt::time(stats.oldest_ms.unwrap_or(0), "%H:%M:%S")
+                    ),
+                    dim,
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(format!("#{} ", msg.seq), Style::new().bold()),
+                Span::raw(fmt::time(msg.time_ms, "%Y-%m-%d %H:%M:%S%.3f")),
+                Span::styled(
+                    format!(
+                        "  Δ {}  QoS {}  {}  {} B  {}",
+                        delta.unwrap_or_else(|| "–".into()),
+                        msg.qos,
+                        if msg.retain { "retain" } else { "no retain" },
+                        msg.payload.len(),
+                        fmt::kind(&msg.payload)
+                    ),
+                    dim,
+                ),
+                if self.history_sel.is_none() {
+                    Span::styled("  LIVE", Style::new().fg(Color::Green).bold())
+                } else {
+                    Span::styled("  L = live", dim)
+                },
+            ]),
+        ];
+        let info_block = Block::bordered().border_style(dim).title(Span::styled(format!(" {path} "), Style::new().bold()));
+        f.render_widget(Paragraph::new(info_lines).block(info_block), info);
+
+        // Payload
+        if self.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.view)) {
+            self.rendered = Some((msg.seq, self.view, payload::render(&msg.payload, self.view)));
+        }
+        let view = match self.view {
+            View::Auto => "Auto",
+            View::Text => "Text",
+            View::Json => "JSON",
+            View::Hex => "Hex",
+        };
+        let text = self.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
+        let block = self.pane(format!(" Payload [{view}] · v wechselt "), Focus::Payload);
+        f.render_widget(Paragraph::new(text).block(block).scroll((self.payload_scroll, 0)), body);
+
+        // History, newest first, only the visible slice.
+        let block = self.pane(format!(" Verlauf ({}) ", node.history.len()), Focus::History);
+        let inner = block.inner(history);
+        f.render_widget(block, history);
+        let h = (inner.height as usize).saturating_sub(1);
+        self.history_height = h;
+        let n = node.history.len();
+        let cur = n - 1 - idx;
+        if cur < self.history_offset {
+            self.history_offset = cur;
+        } else if cur >= self.history_offset + h {
+            self.history_offset = cur + 1 - h;
+        }
+        let mut lines = vec![Line::from(format!(
+            "{:>8}  {:<12}  {:>9}  Q R  {:>7}  Payload",
+            "seq", "Zeit", "Δ", "Bytes"
+        ))
+        .style(dim)];
+        for i in self.history_offset..(self.history_offset + h).min(n) {
+            let j = n - 1 - i;
+            let m = &node.history[j];
+            let delta = if j > 0 { fmt::delta(m.time_ms - node.history[j - 1].time_ms) } else { String::new() };
+            let line = format!(
+                "{:>8}  {:<12}  {:>9}  {} {}  {:>7}  {}",
+                m.seq,
+                fmt::time(m.time_ms, "%H:%M:%S%.3f"),
+                delta,
+                m.qos,
+                if m.retain { "R" } else { "·" },
+                m.payload.len(),
+                payload::preview(&m.payload, 200)
+            );
+            let style = if m.seq == msg.seq {
+                if self.focus == Focus::History {
+                    Style::new().bg(Color::Indexed(24))
+                } else {
+                    Style::new().bg(Color::Indexed(237))
+                }
+            } else {
+                Style::new()
+            };
+            lines.push(Line::from(line).style(style));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_status(&self, f: &mut Frame, area: Rect) {
+        let t = &self.mon.tree;
+        let mut left = format!(
+            " {} Topics · {} Knoten · {} Nachrichten · {:.0} msg/s · Speicher {} / {}",
+            t.topics,
+            t.node_count(),
+            t.messages,
+            self.mon.rate(),
+            fmt::bytes(t.bytes),
+            fmt::bytes(t.budget)
+        );
+        if self.mon.dropped > 0 {
+            left.push_str(&format!(" · {} verworfen", self.mon.dropped));
+        }
+        let right = format!(
+            "Draw {:.1} ms · Ingest {} in {:.2} ms · ? Hilfe ",
+            self.draw_time.as_secs_f64() * 1000.0,
+            self.mon.ingest_batch,
+            self.mon.ingest_time.as_secs_f64() * 1000.0
+        );
+        let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(right.chars().count() as u16)]).areas(area);
+        f.render_widget(Line::from(left).style(Style::new().fg(Color::Gray).bg(Color::Indexed(235))), l);
+        f.render_widget(Line::from(right).style(Style::new().fg(Color::DarkGray).bg(Color::Indexed(235))), r);
+    }
+
+    fn draw_publish(&self, f: &mut Frame) {
+        let area = centered(f.area(), 80, 14);
+        f.render_widget(Clear, area);
+        let block = Block::bordered()
+            .border_style(Style::new().fg(Color::Cyan))
+            .title(" Senden · Tab Feld · Enter senden · Strg+J Zeilenumbruch · Strg+U leeren · Esc schließen ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let fm = &self.form;
+        let mark = |i: usize| if fm.field == i { Style::new().fg(Color::Cyan).bold() } else { Style::new().fg(Color::DarkGray) };
+        let cursor = |i: usize| if fm.field == i { "▏" } else { "" };
+        let [t, p, o] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(inner);
+        f.render_widget(
+            Line::from(vec![Span::styled("Topic    ", mark(0)), Span::raw(format!("{}{}", fm.topic, cursor(0)))]),
+            t,
+        );
+        let payload = Paragraph::new(format!("{}{}", fm.payload, cursor(1)))
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().border_style(mark(1)).title(Span::styled(
+                format!(" Payload {} B{} ", fm.payload.len(), payload::json_warning(&fm.payload).map(|w| format!(" · {w}")).unwrap_or_default()),
+                mark(1),
+            )));
+        f.render_widget(payload, p);
+        f.render_widget(
+            Line::from(vec![
+                Span::styled("QoS ", mark(2)),
+                Span::raw(format!("◂ {} ▸", fm.qos)),
+                Span::raw("    "),
+                Span::styled("Retain ", mark(3)),
+                Span::raw(if fm.retain { "[x]" } else { "[ ]" }),
+                Span::styled("  (Leertaste)", Style::new().fg(Color::DarkGray)),
+            ]),
+            o,
+        );
+    }
+}
+
+fn draw_help(f: &mut Frame) {
+    let area = centered(f.area(), 72, KEYS.len() as u16 + 4);
+    f.render_widget(Clear, area);
+    let lines: Vec<Line> = KEYS
+        .iter()
+        .map(|(k, d)| Line::from(vec![Span::styled(format!(" {k:<20}"), Style::new().fg(Color::Cyan)), Span::raw(*d)]))
+        .collect();
+    let block = Block::bordered().border_style(Style::new().fg(Color::Cyan)).title(" Tasten · beliebige Taste schließt ");
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+}
+
+fn run(term: &mut DefaultTerminal, app: &mut Tui) -> io::Result<()> {
+    let mut last_draw = Instant::now() - IDLE_REDRAW;
+    let mut dirty = true;
+    loop {
+        let wait = FRAME.saturating_sub(last_draw.elapsed());
+        if event::poll(wait)? {
+            // Handle everything queued, then draw once.
+            loop {
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k),
+                    Event::Resize(..) => {}
+                    _ => {}
+                }
+                dirty = true;
+                if app.quit || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+        if app.quit {
+            return Ok(());
+        }
+        if last_draw.elapsed() >= FRAME {
+            dirty |= app.mon.ingest() > 0;
+            if dirty || last_draw.elapsed() >= IDLE_REDRAW {
+                let start = Instant::now();
+                term.draw(|f| app.draw(f))?;
+                app.draw_time = start.elapsed();
+                last_draw = Instant::now();
+                dirty = false;
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut config = Config::load();
+    let profile = match parse_args(&mut config) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let mut app = Tui::new(config, profile);
+    app.connect();
+    let mut term = ratatui::init();
+    let result = run(&mut term, &mut app);
+    ratatui::restore();
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
