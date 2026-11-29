@@ -61,7 +61,7 @@ pub fn diff(prev: &[u8], cur: &[u8]) -> Vec<String> {
                         (Some(x), Some(y)) => format!(" ({:+})", round(y - x)),
                         _ => String::new(),
                     };
-                    out.push(format!("{path}: {old} → {new}{delta}"));
+                    out.push(format!("{path}: {old} -> {new}{delta}"));
                 }
                 Some(_) => {}
                 None => out.push(format!("+ {path}: {new}")),
@@ -81,8 +81,8 @@ pub fn diff(prev: &[u8], cur: &[u8]) -> Vec<String> {
     }
     let (a, b) = (String::from_utf8_lossy(prev), String::from_utf8_lossy(cur));
     match (number(&a), number(&b)) {
-        (Some(x), Some(y)) => vec![format!("{} → {} ({:+})", a.trim(), b.trim(), round(y - x))],
-        _ => vec![format!("{} → {} bytes", prev.len(), cur.len())],
+        (Some(x), Some(y)) => vec![format!("{} -> {} ({:+})", a.trim(), b.trim(), round(y - x))],
+        _ => vec![format!("{} -> {} bytes", prev.len(), cur.len())],
     }
 }
 
@@ -143,14 +143,14 @@ mod tests {
         let a = br#"{"t":21.4,"h":50,"mode":"auto","gone":1}"#;
         let b = br#"{"t":21.5,"h":50,"mode":"eco","new":true}"#;
         let d = diff(a, b);
-        assert!(d.contains(&"t: 21.4 → 21.5 (+0.1)".to_string()), "{d:?}");
-        assert!(d.contains(&"mode: \"auto\" → \"eco\"".to_string()), "{d:?}");
+        assert!(d.contains(&"t: 21.4 -> 21.5 (+0.1)".to_string()), "{d:?}");
+        assert!(d.contains(&"mode: \"auto\" -> \"eco\"".to_string()), "{d:?}");
         assert!(d.contains(&"+ new: true".to_string()), "{d:?}");
         assert!(d.contains(&"- gone: 1".to_string()), "{d:?}");
         assert!(!d.iter().any(|l| l.starts_with("h:")));
         assert!(diff(a, a).is_empty());
-        assert_eq!(diff(b"20", b"21.5"), ["20 → 21.5 (+1.5)"]);
-        assert_eq!(diff(b"ON", b"OFF"), ["2 → 3 bytes"]);
+        assert_eq!(diff(b"20", b"21.5"), ["20 -> 21.5 (+1.5)"]);
+        assert_eq!(diff(b"ON", b"OFF"), ["2 -> 3 bytes"]);
     }
 
     #[test]

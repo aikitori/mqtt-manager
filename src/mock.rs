@@ -165,6 +165,10 @@ fn noise(n: u64, salt: &str) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
+fn now_ms_u64() -> u64 {
+    crate::mqtt::now_ms() as u64
+}
+
 fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
@@ -217,6 +221,15 @@ fn traffic(n: u64) -> Vec<(String, Vec<u8>, u8)> {
     }
     if n.is_multiple_of(7) {
         out.push(("garage/door/raw".into(), vec![0x02, (n & 0xff) as u8, 0xff, 0x00, 0x10, 0x7f, 0x80, 0x03], 0));
+    }
+    if n.is_multiple_of(4) {
+        // Sparkplug B, as an industrial edge node would publish it.
+        let payload = crate::decode::encode::sparkplug(
+            now_ms_u64(),
+            n / 4 % 256,
+            &[("Pressure", 10, round1(2.0 + noise(n, "bar"))), ("Running", 11, 1.0), ("Starts", 3, (n / 40) as f64)],
+        );
+        out.push(("spBv1.0/plant1/DDATA/edge1/pump".into(), payload, 0));
     }
     if n.is_multiple_of(40) {
         out.push(("logs/server".into(), format!("line {n}\nanother line\n  indented").into_bytes(), 0));

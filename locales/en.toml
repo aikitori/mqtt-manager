@@ -41,9 +41,62 @@ new = "New tab (Ctrl+T)"
 close = "Close tab (Ctrl+W)"
 rate = "{rate}/s"
 
+[pause]
+pause = "Pause"
+resume = "Resume ({n} waiting)"
+hint = "Freeze the view. Messages keep arriving and wait (up to 500,000) until you resume."
+
+[filters]
+hint = "subscriptions"
+tooltip = "Subscription filters, separated by spaces or commas. Enter applies them without reconnecting."
+
+[repeat]
+title = "Repeat"
+hint = "Publish repeatedly from the network task. Placeholders in topic and payload: {n} counter, {ts} Unix ms, {iso} time, {rand} random"
+every = "every"
+count = "times"
+count_hint = "0 = until stopped"
+start = "Start"
+stop = "Stop"
+status = "repeat {sent}/{total}"
+
+[templates]
+title = "Templates ({n})"
+empty = "No templates yet: fill in topic and payload, then Save."
+save = "Save as template"
+delete = "Delete template"
+
+[pin]
+hint = "Pin this topic (shown above the tree)"
+
+[export]
+topic = "Export"
+subtree = "Export subtree"
+hint = "Write the stored history as JSON Lines to the downloads folder"
+done = "Exported {n} messages to {path}"
+failed = "Export failed: {error}"
+
+[retained]
+topic = "Delete retained"
+subtree = "Delete retained in subtree"
+hint = "Clear retained messages by publishing empty retained payloads. Only topics where a retained copy was received."
+confirm = "Delete {n} retained message(s)?"
+cancel = "Cancel"
+none = "No retained messages known here."
+deleted = "Deleted {n} retained message(s)"
+
+[diff]
+title = "Changes since previous ({n})"
+
+[chart]
+title = "Chart"
+seconds = "seconds"
+
 [tree]
 title = "topics ({n})"
 filter = "Filter topics …"
+search_payload = "Search in payloads …"
+search_payload_hint = "Search the last value of every topic instead of topic names"
 filter_title = "filter: {filter} ({n})"
 empty = "No messages yet."
 no_match = "No topic matches."
@@ -64,6 +117,7 @@ live_tag = "LIVE"
 live_key = "L = live"
 
 [view]
+more = "More formats"
 auto = "Auto"
 text = "Text"
 json = "JSON"
@@ -154,6 +208,29 @@ presets_added = "{n} profile(s) added"
 font = "Font"
 font_sans = "Sans"
 font_mono = "Monospace"
+theme = "Theme"
+theme_system = "System"
+theme_light = "Light"
+theme_dark = "Dark"
+tls_section = "TLS certificates"
+ca_file = "CA file"
+ca_file_hint = "PEM, trusted in addition to the system store"
+cert_file = "Client certificate"
+key_file = "Client key"
+pem_hint = "PEM file, for mutual TLS"
+insecure = "Accept any server certificate (insecure)"
+insecure_hint = "For self-signed test brokers only: the connection is encrypted but the server is not verified."
+connection_section = "Connection"
+websocket = "WebSocket"
+keep_alive = "Keep-alive"
+session = "Session"
+clean_session = "Clean session"
+clean_session_hint = "Off: the broker keeps subscriptions and queues QoS 1/2 messages while disconnected (needs a stable client ID; one is derived from the profile if empty)."
+session_expiry = "Session expiry"
+will_section = "Last will"
+will_topic = "Topic"
+will_hint = "empty = no last will"
+will_payload = "Payload"
 language = "Language"
 language_auto = "System"
 language_hint = "Applies after a restart."

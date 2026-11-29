@@ -32,6 +32,27 @@ pub enum UiFont {
     Mono,
 }
 
+/// GUI colour theme.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// A saved message for the publish form.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Template {
+    pub name: String,
+    pub topic: String,
+    pub payload: String,
+    pub qos: u8,
+    pub retain: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Profile {
@@ -195,9 +216,12 @@ pub struct Config {
     pub language: String,
     /// GUI font family.
     pub font: UiFont,
+    pub theme: Theme,
     /// Profile names of the open tabs, restored on start.
     pub tabs: Vec<String>,
     pub active_tab: usize,
+    /// Saved messages for the publish form, shared by all profiles.
+    pub templates: Vec<Template>,
     pub profiles: Vec<Profile>,
 }
 
@@ -209,8 +233,10 @@ impl Default for Config {
             memory_mb: 512,
             language: "auto".into(),
             font: UiFont::Sans,
+            theme: Theme::System,
             tabs: Vec::new(),
             active_tab: 0,
+            templates: Vec::new(),
             profiles: [vec![Profile::mock(), Profile::stress(), Profile::default()], Profile::public_presets()]
                 .concat(),
         }

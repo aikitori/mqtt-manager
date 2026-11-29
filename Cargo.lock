@@ -1436,6 +1436,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui_plot"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8dca4871c15d51aadb79534dcf51a8189e5de3426ee7b465eb7db9a0a81ea67"
+dependencies = [
+ "ahash 0.8.15",
+ "egui",
+ "emath",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2699,6 +2710,7 @@ dependencies = [
  "ciborium",
  "directories",
  "eframe",
+ "egui_plot",
  "ratatui",
  "rcgen",
  "rmpv",
