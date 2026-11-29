@@ -9,12 +9,34 @@ use std::time::{Duration, Instant};
 
 use mqtt_manager::config::{Profile, Protocol};
 use mqtt_manager::monitor::Monitor;
-use mqtt_manager::mqtt::{Props, Status};
+use mqtt_manager::mqtt::{Props, RepeatSpec, Status};
 
 struct Ports {
     v4: u16,
     v5: u16,
     v4_auth: u16,
+    ws: u16,
+    tls: u16,
+    /// PEM of the test CA that signed the TLS listener's certificate.
+    ca_file: std::path::PathBuf,
+}
+
+/// A throwaway CA and a server certificate for 127.0.0.1/localhost.
+fn test_certs(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let server = CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+    let cert = server.signed_by(&key, &ca_cert, &ca_key).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    let paths = (dir.join("ca.pem"), dir.join("server.pem"), dir.join("server.key"));
+    std::fs::write(&paths.0, ca_cert.pem()).unwrap();
+    std::fs::write(&paths.1, cert.pem()).unwrap();
+    std::fs::write(&paths.2, key.serialize_pem()).unwrap();
+    paths
 }
 
 fn free_port() -> u16 {
@@ -26,7 +48,14 @@ fn free_port() -> u16 {
 fn broker() -> &'static Ports {
     static PORTS: std::sync::OnceLock<Ports> = std::sync::OnceLock::new();
     static START: Once = Once::new();
-    let ports = PORTS.get_or_init(|| Ports { v4: free_port(), v5: free_port(), v4_auth: free_port() });
+    let ports = PORTS.get_or_init(|| Ports {
+        v4: free_port(),
+        v5: free_port(),
+        v4_auth: free_port(),
+        ws: free_port(),
+        tls: free_port(),
+        ca_file: std::env::temp_dir().join(format!("mqtt-manager-e2e-{}", std::process::id())).join("ca.pem"),
+    });
     START.call_once(|| {
         let listener = |name: &str, port: u16, auth: &str| {
             format!(
@@ -61,6 +90,17 @@ fn broker() -> &'static Ports {
             listener("v4.auth", ports.v4_auth, r#"auth = { tester = "secret" }"#),
             listener("v5.plain", ports.v5, ""),
         );
+        let config = format!("{config}\n{}", listener("ws.plain", ports.ws, ""));
+        let (_, cert, key) = test_certs(ports.ca_file.parent().unwrap());
+        let tls = listener("v4.tls", ports.tls, "").replace(
+            "next_connection_delay_ms = 1",
+            &format!(
+                "next_connection_delay_ms = 1\n[v4.tls.tls]\ncertpath = \"{}\"\nkeypath = \"{}\"",
+                cert.display(),
+                key.display()
+            ),
+        );
+        let config = format!("{config}\n{tls}");
         let config: rumqttd::Config = toml::from_str(&config).expect("broker config");
         std::thread::spawn(move || {
             let mut broker = rumqttd::Broker::new(config);
@@ -68,7 +108,7 @@ fn broker() -> &'static Ports {
         });
         // Wait until the listeners accept connections.
         let deadline = Instant::now() + Duration::from_secs(10);
-        for port in [ports.v4, ports.v5, ports.v4_auth] {
+        for port in [ports.v4, ports.v5, ports.v4_auth, ports.ws, ports.tls] {
             while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
                 assert!(Instant::now() < deadline, "broker did not start");
                 std::thread::sleep(Duration::from_millis(20));
@@ -277,4 +317,187 @@ fn disconnect_stops_the_stream() {
     mon.ingest();
     assert_eq!(mon.tree.messages, 1, "no messages after disconnect");
     assert_eq!(mon.status, Status::Disconnected, "late status events are ignored");
+}
+
+#[test]
+fn filters_change_without_reconnect() {
+    let mut mon = monitor();
+    connected(&mut mon, &profile(Protocol::V5, "e2e/live/a/#"));
+    let before = mon.tree.messages;
+    assert!(mon.set_filters("e2e/live/b/#"));
+    std::thread::sleep(Duration::from_millis(300));
+    mon.publish("e2e/live/a/x".into(), b"old".to_vec(), 1, false, None);
+    mon.publish("e2e/live/b/x".into(), b"new".to_vec(), 1, false, None);
+    wait(&mut mon, "message on the new filter", |m| m.tree.get("e2e/live/b/x").is_some());
+    std::thread::sleep(Duration::from_millis(200));
+    mon.ingest();
+    assert!(mon.tree.get("e2e/live/a/x").is_none(), "old filter was unsubscribed");
+    assert_eq!(mon.status, Status::Connected);
+    assert_eq!(mon.tree.messages, before + 1);
+}
+
+#[test]
+fn repeat_publishes_with_placeholders() {
+    let mut mon = monitor();
+    connected(&mut mon, &profile(Protocol::V311, "e2e/repeat/#"));
+    let spec = RepeatSpec {
+        topic: "e2e/repeat/{n}".into(),
+        payload: "msg {n}".into(),
+        qos: 1,
+        interval_ms: 1,
+        count: 50,
+        ..RepeatSpec::default()
+    };
+    assert!(mon.start_repeat(spec));
+    wait(&mut mon, "50 repeated messages", |m| m.tree.messages >= 50);
+    wait(&mut mon, "repeat finished", |m| m.repeat.is_some_and(|r| !r.running && r.sent == 50));
+    assert_eq!(last_payload(&mon, "e2e/repeat/50").unwrap(), b"msg 50");
+    assert_eq!(mon.tree.topics, 50);
+}
+
+#[test]
+fn repeat_can_be_stopped() {
+    let mut mon = monitor();
+    connected(&mut mon, &profile(Protocol::V5, "e2e/stoprepeat/#"));
+    mon.start_repeat(RepeatSpec { topic: "e2e/stoprepeat/x".into(), interval_ms: 20, ..RepeatSpec::default() });
+    wait(&mut mon, "some repeated messages", |m| m.tree.messages >= 3);
+    mon.stop_repeat();
+    wait(&mut mon, "repeat stopped", |m| m.repeat.is_some_and(|r| !r.running));
+    let count = mon.tree.messages;
+    std::thread::sleep(Duration::from_millis(300));
+    mon.ingest();
+    assert!(mon.tree.messages <= count + 1, "no more messages after stop");
+}
+
+#[test]
+fn retained_messages_can_be_deleted() {
+    let mut publisher = monitor();
+    connected(&mut publisher, &profile(Protocol::V311, "e2e/del-ack"));
+    for t in ["e2e/del/a", "e2e/del/b/c"] {
+        publisher.publish(t.into(), b"keep".to_vec(), 1, true, None);
+    }
+    publisher.publish("e2e/del-ack".into(), b"x".to_vec(), 1, false, None);
+    wait(&mut publisher, "ack", |m| m.tree.get("e2e/del-ack").is_some());
+
+    let mut viewer = monitor();
+    connected(&mut viewer, &profile(Protocol::V311, "e2e/del/#"));
+    wait(&mut viewer, "retained", |m| m.tree.topics == 2);
+    let root = viewer.tree.get("e2e/del").unwrap();
+    let topics = viewer.retained_topics(root, true);
+    assert_eq!(topics.len(), 2, "{topics:?}");
+    assert_eq!(viewer.delete_retained(&topics), 2);
+    wait(&mut viewer, "empty retained echoes", |m| last_payload(m, "e2e/del/a").is_some_and(|p| p.is_empty()));
+
+    let mut fresh = monitor();
+    connected(&mut fresh, &profile(Protocol::V311, "e2e/del/#"));
+    std::thread::sleep(Duration::from_millis(400));
+    fresh.ingest();
+    assert_eq!(fresh.tree.topics, 0, "retained messages are gone");
+}
+
+#[test]
+fn websocket_transport() {
+    let mut p = profile(Protocol::V311, "e2e/ws/#");
+    p.port = broker().ws;
+    p.websocket = true;
+    p.ws_path = "/mqtt".into();
+    let mut mon = monitor();
+    connected(&mut mon, &p);
+    mon.publish("e2e/ws/x".into(), b"over websocket".to_vec(), 1, false, None);
+    wait(&mut mon, "message over websocket", |m| m.tree.get("e2e/ws/x").is_some());
+    assert!(mon.connection.contains("ws://") || mon.connection.contains("mqtt://"), "{}", mon.connection);
+}
+
+#[test]
+fn export_writes_json_lines() {
+    let mut mon = monitor();
+    connected(&mut mon, &profile(Protocol::V5, "e2e/export/#"));
+    mon.publish("e2e/export/a".into(), br#"{"v":1}"#.to_vec(), 1, false, None);
+    mon.publish(
+        "e2e/export/b".into(),
+        vec![0, 255],
+        1,
+        false,
+        Some(Props { content_type: Some("x/y".into()), ..Props::default() }),
+    );
+    wait(&mut mon, "two messages", |m| m.tree.topics == 2);
+    let dir = std::env::temp_dir().join(format!("mqtt-export-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("out.jsonl");
+    let n = mon.export(mon.tree.get("e2e/export").unwrap(), true, &file).unwrap();
+    assert_eq!(n, 2);
+    let lines: Vec<serde_json::Value> =
+        std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[0]["topic"], "e2e/export/a");
+    assert_eq!(lines[0]["payload"], r#"{"v":1}"#);
+    assert_eq!(lines[1]["payload_base64"], "AP8=");
+    assert_eq!(lines[1]["properties"]["Content type"], "x/y");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn persistent_session_keeps_queued_messages() {
+    let mut p = profile(Protocol::V311, "e2e/persist/#");
+    p.client_id = format!("e2e-persist-{}", std::process::id());
+    p.clean_session = false;
+    let mut mon = monitor();
+    connected(&mut mon, &p);
+    mon.disconnect();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut other = monitor();
+    connected(&mut other, &profile(Protocol::V311, "e2e/persist-ack"));
+    other.publish("e2e/persist/while-away".into(), b"queued".to_vec(), 1, false, None);
+    other.publish("e2e/persist-ack".into(), b"x".to_vec(), 1, false, None);
+    wait(&mut other, "ack", |m| m.tree.get("e2e/persist-ack").is_some());
+
+    let mut back = monitor();
+    connected(&mut back, &p);
+    wait(&mut back, "message queued while away", |m| m.tree.get("e2e/persist/while-away").is_some());
+}
+
+fn tls_profile() -> Profile {
+    let mut p = profile(Protocol::V311, "e2e/tls/#");
+    p.host = "localhost".into();
+    p.port = broker().tls;
+    p.tls = true;
+    p
+}
+
+#[test]
+fn tls_with_own_ca() {
+    let mut p = tls_profile();
+    p.ca_file = broker().ca_file.display().to_string();
+    let mut mon = monitor();
+    connected(&mut mon, &p);
+    mon.publish("e2e/tls/x".into(), b"encrypted".to_vec(), 1, false, None);
+    wait(&mut mon, "message over TLS", |m| m.tree.get("e2e/tls/x").is_some());
+}
+
+#[test]
+fn tls_rejects_unknown_ca() {
+    let mut mon = monitor();
+    mon.connect(&tls_profile());
+    wait(
+        &mut mon,
+        "certificate error",
+        |m| matches!(&m.status, Status::Error(e) if e.contains("certificate") || e.contains("Certificate") || e.contains("issuer")),
+    );
+}
+
+#[test]
+fn tls_insecure_accepts_self_signed() {
+    let mut p = tls_profile();
+    p.tls_insecure = true;
+    let mut mon = monitor();
+    connected(&mut mon, &p);
+}
+
+#[test]
+fn tls_missing_ca_file_is_reported() {
+    let mut p = tls_profile();
+    p.ca_file = "/nonexistent/ca.pem".into();
+    let mut mon = monitor();
+    mon.connect(&p);
+    wait(&mut mon, "file error", |m| matches!(&m.status, Status::Error(e) if e.contains("CA file")));
 }

@@ -48,6 +48,28 @@ pub struct Profile {
     pub topics: String,
     /// Subscription QoS (0 is the cheapest for watching).
     pub qos: u8,
+    /// Extra CA certificate (PEM), trusted in addition to the system store.
+    pub ca_file: String,
+    /// Client certificate chain and key (PEM) for mutual TLS.
+    pub cert_file: String,
+    pub key_file: String,
+    /// Accept any server certificate (self-signed brokers). Insecure.
+    pub tls_insecure: bool,
+    /// MQTT over WebSocket (`ws://`, or `wss://` with TLS).
+    pub websocket: bool,
+    pub ws_path: String,
+    pub keep_alive: u16,
+    /// Clean session (3.1.1) / clean start (5). Off keeps the broker session.
+    pub clean_session: bool,
+    /// MQTT 5 session expiry in seconds (0 = ends with the connection).
+    pub session_expiry: u32,
+    /// Last will, sent by the broker when the connection drops. Empty topic = none.
+    pub will_topic: String,
+    pub will_payload: String,
+    pub will_qos: u8,
+    pub will_retain: bool,
+    /// Pinned topics, shown on top.
+    pub pinned: Vec<String>,
 }
 
 impl Default for Profile {
@@ -63,6 +85,20 @@ impl Default for Profile {
             client_id: String::new(),
             topics: "#".into(),
             qos: 0,
+            ca_file: String::new(),
+            cert_file: String::new(),
+            key_file: String::new(),
+            tls_insecure: false,
+            websocket: false,
+            ws_path: "/mqtt".into(),
+            keep_alive: 30,
+            clean_session: true,
+            session_expiry: 0,
+            will_topic: String::new(),
+            will_payload: String::new(),
+            will_qos: 0,
+            will_retain: false,
+            pinned: Vec::new(),
         }
     }
 }
@@ -133,6 +169,14 @@ impl Profile {
         let id = self.client_id.trim();
         if !id.is_empty() {
             return id.to_owned();
+        }
+        if !self.clean_session {
+            // A persistent session needs the same id on every connect.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in self.name.bytes().chain(self.host.bytes()) {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            return format!("mqtt-manager-{:08x}", h as u32);
         }
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         format!("mqtt-manager-{:08x}", nanos ^ std::process::id())
@@ -211,6 +255,8 @@ impl Config {
         self.memory_mb = self.memory_mb.clamp(16, 64 * 1024);
         for p in &mut self.profiles {
             p.qos = p.qos.min(2);
+            p.will_qos = p.will_qos.min(2);
+            p.keep_alive = p.keep_alive.clamp(5, 3600);
         }
     }
 
@@ -220,7 +266,14 @@ impl Config {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        // Passwords live in this file: readable by the user only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 

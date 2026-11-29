@@ -464,12 +464,7 @@ impl Tui {
                 }
             }
             KeyCode::Char('v') => {
-                self.tab.view = match self.tab.view {
-                    View::Auto => View::Text,
-                    View::Text => View::Json,
-                    View::Json => View::Hex,
-                    View::Hex => View::Auto,
-                };
+                self.tab.view = self.tab.view.next();
                 self.tab.payload_scroll = 0;
             }
             KeyCode::Char('L') => {
@@ -869,14 +864,9 @@ impl Tui {
 
         // Payload
         if self.tab.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.tab.view)) {
-            self.tab.rendered = Some((msg.seq, self.tab.view, payload::render(&msg.payload, self.tab.view)));
+            self.tab.rendered = Some((msg.seq, self.tab.view, payload::render_for(&msg.payload, self.tab.view, &path)));
         }
-        let view = match self.tab.view {
-            View::Auto => t!("view.auto"),
-            View::Text => t!("view.text"),
-            View::Json => t!("view.json"),
-            View::Hex => t!("view.hex"),
-        };
+        let view = self.tab.view.label();
         let text = self.tab.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
         let block = self.pane(format!(" {} ", t!("view.title", view = view)), Focus::Payload);
         f.render_widget(Paragraph::new(text).block(block).scroll((self.tab.payload_scroll, 0)), body);

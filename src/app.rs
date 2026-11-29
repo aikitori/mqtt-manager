@@ -763,7 +763,7 @@ impl App {
         }
 
         if self.tab.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.tab.view)) {
-            self.tab.rendered = Some((msg.seq, self.tab.view, payload::render(&msg.payload, self.tab.view)));
+            self.tab.rendered = Some((msg.seq, self.tab.view, payload::render_for(&msg.payload, self.tab.view, &path)));
         }
         let text = self.tab.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
         let max_h = ui.available_height() * 0.45;

@@ -6,6 +6,74 @@ pub enum View {
     Text,
     Json,
     Hex,
+    Base64,
+    MsgPack,
+    Cbor,
+    Protobuf,
+    Sparkplug,
+}
+
+impl View {
+    pub const ALL: [View; 9] = [
+        View::Auto,
+        View::Text,
+        View::Json,
+        View::Hex,
+        View::Base64,
+        View::MsgPack,
+        View::Cbor,
+        View::Protobuf,
+        View::Sparkplug,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            View::Auto => crate::t!("view.auto"),
+            View::Text => crate::t!("view.text"),
+            View::Json => crate::t!("view.json"),
+            View::Hex => crate::t!("view.hex"),
+            View::Base64 => "Base64",
+            View::MsgPack => "MessagePack",
+            View::Cbor => "CBOR",
+            View::Protobuf => "Protobuf",
+            View::Sparkplug => "Sparkplug B",
+        }
+    }
+
+    pub fn next(self) -> View {
+        let i = View::ALL.iter().position(|v| *v == self).unwrap_or(0);
+        View::ALL[(i + 1) % View::ALL.len()]
+    }
+}
+
+/// Sparkplug B topics start with this namespace.
+pub fn is_sparkplug_topic(topic: &str) -> bool {
+    topic.starts_with("spBv1.0/")
+}
+
+/// Renders a payload for display; `topic` lets Auto pick Sparkplug B.
+pub fn render_for(payload: &[u8], view: View, topic: &str) -> String {
+    let decoded = |r: Result<String, String>| match r {
+        Ok(text) => text,
+        Err(e) => format!("({e})\n\n{}", hex_dump(&payload[..payload.len().min(MAX_HEX)])),
+    };
+    match view {
+        View::Auto if is_sparkplug_topic(topic) => match crate::decode::sparkplug(payload) {
+            Ok(text) => text,
+            Err(_) => render(payload, View::Auto),
+        },
+        View::Base64 => match crate::decode::base64_decode(payload) {
+            Some(bytes) => {
+                format!("{}\n\n{}", crate::t!("payload.decoded", n = bytes.len()), render(&bytes, View::Auto))
+            }
+            None => decoded(Err(crate::t!("payload.not_base64").to_owned())),
+        },
+        View::MsgPack => decoded(crate::decode::msgpack(payload)),
+        View::Cbor => decoded(crate::decode::cbor(payload)),
+        View::Protobuf => decoded(crate::decode::protobuf(payload)),
+        View::Sparkplug => decoded(crate::decode::sparkplug(payload)),
+        _ => render(payload, view),
+    }
 }
 
 /// Display limits: laying out megabytes of text every frame would stall the UI.
@@ -17,7 +85,8 @@ pub fn render(payload: &[u8], view: View) -> String {
     let hex = match view {
         View::Hex => true,
         View::Auto => std::str::from_utf8(payload).is_err(),
-        _ => false,
+        View::Text | View::Json => false,
+        _ => return render_for(payload, view, ""),
     };
     let mut out = if hex {
         hex_dump(&payload[..payload.len().min(MAX_HEX)])

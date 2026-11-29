@@ -384,6 +384,43 @@ impl TopicTree {
         }
     }
 
+    /// Topics whose last value contains `needle` (ASCII case-insensitive), in
+    /// tree order. Only the first 64 KiB of each payload are searched.
+    pub fn matching_payload(&self, needle: &str, out: &mut Vec<NodeId>) {
+        out.clear();
+        let n = needle.as_bytes();
+        let mut stack: Vec<NodeId> = self.nodes[0].children.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id as usize];
+            if let Some(e) = node.history.back() {
+                let hay = &e.payload[..e.payload.len().min(64 * 1024)];
+                if !n.is_empty() && hay.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)) {
+                    out.push(id);
+                }
+            }
+            stack.extend(node.children.iter().rev());
+        }
+    }
+
+    /// `id` and, with `subtree`, all nodes below it that have messages.
+    pub fn topics_under(&self, id: NodeId, subtree: bool) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if self.nodes[id as usize].count > 0 {
+            out.push(id);
+        }
+        if subtree {
+            let mut stack: Vec<NodeId> = self.nodes[id as usize].children.iter().rev().copied().collect();
+            while let Some(c) = stack.pop() {
+                let node = &self.nodes[c as usize];
+                if node.count > 0 {
+                    out.push(c);
+                }
+                stack.extend(node.children.iter().rev());
+            }
+        }
+        out
+    }
+
     /// All topics with messages, in tree order.
     pub fn topics_with_messages(&self) -> Vec<NodeId> {
         let mut out = Vec::new();

@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rumqttc::{AsyncClient, MqttOptions, Outgoing, Packet, QoS, Transport};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rumqttc::{AsyncClient, MqttOptions, Outgoing, Packet, QoS, TlsConfiguration, Transport};
 use tokio::sync::mpsc as tmpsc;
 
 use crate::config::{Profile, Protocol};
@@ -89,7 +91,61 @@ pub enum Status {
 
 pub enum Command {
     /// `props` are sent with MQTT 5 and ignored with 3.1.1.
-    Publish { topic: String, payload: Vec<u8>, qos: u8, retain: bool, props: Option<Props> },
+    Publish {
+        topic: String,
+        payload: Vec<u8>,
+        qos: u8,
+        retain: bool,
+        props: Option<Props>,
+    },
+    /// Replaces the subscription filters without reconnecting.
+    SetFilters(Vec<String>),
+    /// Publishes repeatedly from the network task (replaces a running repeat).
+    Repeat(RepeatSpec),
+    StopRepeat,
+}
+
+/// Repeated publishing. `{n}` (1-based counter), `{ts}` (Unix ms), `{iso}`
+/// (local time) and `{rand}` are replaced in topic and payload.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepeatSpec {
+    pub topic: String,
+    pub payload: String,
+    pub qos: u8,
+    pub retain: bool,
+    pub props: Option<Props>,
+    pub interval_ms: u64,
+    /// 0 repeats until stopped.
+    pub count: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RepeatStatus {
+    pub sent: u64,
+    pub total: u64,
+    pub running: bool,
+}
+
+/// Fills the repeat placeholders. Templates without `{` are returned as is.
+pub fn expand(template: &str, n: u64) -> String {
+    if !template.contains('{') {
+        return template.to_owned();
+    }
+    let mut out = template.replace("{n}", &n.to_string());
+    if out.contains("{ts}") {
+        out = out.replace("{ts}", &now_ms().to_string());
+    }
+    if out.contains("{iso}") {
+        out = out.replace("{iso}", &chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+    }
+    while out.contains("{rand}") {
+        // splitmix64 over time and counter: different per placeholder, no extra crate.
+        let mut x = (now_ms() as u64) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ out.len() as u64;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out = out.replacen("{rand}", &((x ^ (x >> 31)) % 1_000_000).to_string(), 1);
+    }
+    out
 }
 
 /// Shared between the network task and the UI. The network side appends,
@@ -102,6 +158,7 @@ pub struct Inbox {
     pub dropped: u64,
     /// Non-fatal problem to show, e.g. a rejected subscription.
     pub notice: Option<String>,
+    pub repeat: Option<RepeatStatus>,
 }
 
 pub type SharedInbox = Arc<Mutex<Inbox>>;
@@ -147,6 +204,17 @@ impl Sink {
             inbox.notice = Some(text);
         }
         (self.waker)(Wake::Now);
+    }
+
+    pub fn repeat(&self, status: RepeatStatus) {
+        {
+            let mut inbox = self.inbox.lock().expect("inbox");
+            if inbox.generation != self.generation {
+                return;
+            }
+            inbox.repeat = Some(status);
+        }
+        (self.waker)(Wake::Soon);
     }
 
     pub fn message(&self, topic: String, payload: Box<[u8]>, qos: u8, retain: bool, props: Option<Box<Props>>) {
@@ -207,6 +275,7 @@ impl Backend {
         inbox.status = None;
         inbox.dropped = 0;
         inbox.notice = None;
+        inbox.repeat = None;
         inbox.generation
     }
 
@@ -240,8 +309,13 @@ impl Backend {
     }
 
     pub fn publish(&self, topic: String, payload: Vec<u8>, qos: u8, retain: bool, props: Option<Props>) -> bool {
+        self.send(Command::Publish { topic, payload, qos, retain, props })
+    }
+
+    /// Sends a command to the running connection; false when not connected.
+    pub fn send(&self, cmd: Command) -> bool {
         match &self.session {
-            Some(s) => s.commands.send(Command::Publish { topic, payload, qos, retain, props }).is_ok(),
+            Some(s) => s.commands.send(cmd).is_ok(),
             None => false,
         }
     }
@@ -259,39 +333,202 @@ fn to_qos(q: u8) -> QoS {
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const MAX_PACKET: usize = 16 * 1024 * 1024;
 
-async fn run_v3(profile: Profile, mut commands: tmpsc::UnboundedReceiver<Command>, sink: Sink) {
-    use rumqttc::{SubscribeFilter, SubscribeReasonCode};
+/// Broker address and transport for a profile. For WebSocket the address is
+/// the full URL, as rumqttc expects.
+fn endpoint(p: &Profile) -> Result<(String, Transport), String> {
+    let host = p.host.trim().to_owned();
+    let tls = if p.tls { Some(TlsConfiguration::Rustls(crate::tls::client_config(p)?)) } else { None };
+    Ok(if p.websocket {
+        let path = p.ws_path.trim();
+        let path = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
+        let url = format!("{}://{host}:{}{path}", if p.tls { "wss" } else { "ws" }, p.port);
+        (url, tls.map_or(Transport::Ws, Transport::Wss))
+    } else {
+        (host, tls.map_or(Transport::Tcp, Transport::Tls))
+    })
+}
 
-    let mut opts = MqttOptions::new(profile.effective_client_id(), profile.host.trim(), profile.port);
-    opts.set_keep_alive(Duration::from_secs(30));
-    opts.set_max_packet_size(MAX_PACKET, MAX_PACKET);
-    if !profile.username.is_empty() {
-        opts.set_credentials(profile.username.clone(), profile.password.clone());
-    }
-    if profile.tls {
-        opts.set_transport(Transport::tls_with_default_config());
-    }
-    let (client, mut eventloop) = AsyncClient::new(opts, 256);
-    let filters: Vec<SubscribeFilter> =
-        profile.filters().into_iter().map(|f| SubscribeFilter::new(f, to_qos(profile.qos))).collect();
+/// The two rumqttc clients behind one interface, so command handling and
+/// repeated publishing exist once.
+#[derive(Clone)]
+enum Client {
+    V3(AsyncClient),
+    V5(rumqttc::v5::AsyncClient),
+}
 
-    let publisher = client.clone();
-    tokio::spawn(async move {
-        while let Some(Command::Publish { topic, payload, qos, retain, .. }) = commands.recv().await {
-            let _ = publisher.publish(topic, to_qos(qos), retain, payload).await;
+impl Client {
+    async fn publish(&self, topic: String, payload: Vec<u8>, qos: u8, retain: bool, props: Option<&Props>) -> bool {
+        match self {
+            Client::V3(c) => c.publish(topic, to_qos(qos), retain, payload).await.is_ok(),
+            Client::V5(c) => match props {
+                Some(p) => c.publish_with_properties(topic, to_qos5(qos), retain, payload, p.to_v5()).await.is_ok(),
+                None => c.publish(topic, to_qos5(qos), retain, payload).await.is_ok(),
+            },
         }
-        let _ = publisher.disconnect().await;
-    });
+    }
+
+    async fn subscribe(&self, filters: &[String], qos: u8) {
+        if filters.is_empty() {
+            return;
+        }
+        let _ = match self {
+            Client::V3(c) => c
+                .subscribe_many(filters.iter().map(|f| rumqttc::SubscribeFilter::new(f.clone(), to_qos(qos))))
+                .await
+                .is_ok(),
+            Client::V5(c) => {
+                use rumqttc::v5::mqttbytes::v5::Filter;
+                c.subscribe_many(filters.iter().map(|f| Filter::new(f.clone(), to_qos5(qos)))).await.is_ok()
+            }
+        };
+    }
+
+    async fn unsubscribe(&self, filter: String) {
+        let _ = match self {
+            Client::V3(c) => c.unsubscribe(filter).await.is_ok(),
+            Client::V5(c) => c.unsubscribe(filter).await.is_ok(),
+        };
+    }
+
+    async fn disconnect(&self) {
+        let _ = match self {
+            Client::V3(c) => c.disconnect().await.is_ok(),
+            Client::V5(c) => c.disconnect().await.is_ok(),
+        };
+    }
+}
+
+/// Handles UI commands for one connection; ends (and disconnects) when the
+/// UI drops its sender.
+async fn command_loop(
+    client: Client,
+    mut commands: tmpsc::UnboundedReceiver<Command>,
+    filters: Arc<Mutex<Vec<String>>>,
+    sub_qos: u8,
+    sink: Sink,
+) {
+    let mut repeat: Option<(tokio::task::JoinHandle<()>, Arc<AtomicU64>, u64)> = None;
+    let stop = |repeat: &mut Option<(tokio::task::JoinHandle<()>, Arc<AtomicU64>, u64)>, sink: &Sink| {
+        if let Some((task, sent, total)) = repeat.take() {
+            if !task.is_finished() {
+                task.abort();
+                sink.repeat(RepeatStatus { sent: sent.load(Ordering::Relaxed), total, running: false });
+            }
+        }
+    };
+    while let Some(cmd) = commands.recv().await {
+        match cmd {
+            Command::Publish { topic, payload, qos, retain, props } => {
+                client.publish(topic, payload, qos, retain, props.as_ref()).await;
+            }
+            Command::SetFilters(new) => {
+                let old = std::mem::replace(&mut *filters.lock().expect("filters"), new.clone());
+                for f in old.iter().filter(|f| !new.contains(f)) {
+                    client.unsubscribe(f.clone()).await;
+                }
+                let added: Vec<String> = new.into_iter().filter(|f| !old.contains(f)).collect();
+                client.subscribe(&added, sub_qos).await;
+            }
+            Command::Repeat(spec) => {
+                stop(&mut repeat, &sink);
+                let sent = Arc::new(AtomicU64::new(0));
+                let total = spec.count;
+                let task = tokio::spawn(run_repeat(client.clone(), spec, sent.clone(), sink.clone()));
+                repeat = Some((task, sent, total));
+            }
+            Command::StopRepeat => stop(&mut repeat, &sink),
+        }
+    }
+    stop(&mut repeat, &sink);
+    client.disconnect().await;
+}
+
+async fn run_repeat(client: Client, spec: RepeatSpec, sent: Arc<AtomicU64>, sink: Sink) {
+    let mut tick = tokio::time::interval(Duration::from_millis(spec.interval_ms.max(1)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut reported = std::time::Instant::now();
+    let mut n = 0;
+    while spec.count == 0 || n < spec.count {
+        tick.tick().await;
+        n += 1;
+        let (topic, payload) = (expand(&spec.topic, n), expand(&spec.payload, n));
+        if !client.publish(topic, payload.into_bytes(), spec.qos, spec.retain, spec.props.as_ref()).await {
+            break;
+        }
+        sent.store(n, Ordering::Relaxed);
+        if reported.elapsed() >= Duration::from_millis(100) {
+            sink.repeat(RepeatStatus { sent: n, total: spec.count, running: true });
+            reported = std::time::Instant::now();
+        }
+    }
+    sink.repeat(RepeatStatus { sent: n, total: spec.count, running: false });
+}
+
+fn options_v3(p: &Profile) -> Result<MqttOptions, String> {
+    let (addr, transport) = endpoint(p)?;
+    let mut o = MqttOptions::new(p.effective_client_id(), addr, p.port);
+    o.set_keep_alive(Duration::from_secs(p.keep_alive.max(5).into()));
+    o.set_max_packet_size(MAX_PACKET, MAX_PACKET);
+    o.set_clean_session(p.clean_session);
+    if !p.username.is_empty() {
+        o.set_credentials(p.username.clone(), p.password.clone());
+    }
+    if !p.will_topic.trim().is_empty() {
+        let will =
+            rumqttc::LastWill::new(p.will_topic.trim(), p.will_payload.as_bytes(), to_qos(p.will_qos), p.will_retain);
+        o.set_last_will(will);
+    }
+    o.set_transport(transport);
+    Ok(o)
+}
+
+fn options_v5(p: &Profile) -> Result<rumqttc::v5::MqttOptions, String> {
+    use rumqttc::v5::mqttbytes::v5::{ConnectProperties, LastWill};
+    let (addr, transport) = endpoint(p)?;
+    let mut o = rumqttc::v5::MqttOptions::new(p.effective_client_id(), addr, p.port);
+    if p.session_expiry > 0 {
+        let mut props = ConnectProperties::new();
+        props.session_expiry_interval = Some(p.session_expiry);
+        o.set_connect_properties(props);
+    }
+    o.set_keep_alive(Duration::from_secs(p.keep_alive.max(5).into()));
+    o.set_max_packet_size(Some(MAX_PACKET as u32));
+    o.set_clean_start(p.clean_session);
+    // Topic aliases stay off (topic_alias_max unset): with them enabled, the
+    // e2e test against rumqttd lost every message after the first one.
+    if !p.username.is_empty() {
+        o.set_credentials(p.username.clone(), p.password.clone());
+    }
+    if !p.will_topic.trim().is_empty() {
+        let will =
+            LastWill::new(p.will_topic.trim(), p.will_payload.as_bytes(), to_qos5(p.will_qos), p.will_retain, None);
+        o.set_last_will(will);
+    }
+    o.set_transport(transport);
+    Ok(o)
+}
+
+async fn run_v3(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, sink: Sink) {
+    use rumqttc::SubscribeReasonCode;
+
+    let opts = match options_v3(&profile) {
+        Ok(o) => o,
+        Err(e) => return sink.status(Status::Error(e)),
+    };
+    let (client, mut eventloop) = AsyncClient::new(opts, 256);
+    let client = Client::V3(client);
+    let filters = Arc::new(Mutex::new(profile.filters()));
+    tokio::spawn(command_loop(client.clone(), commands, filters.clone(), profile.qos, sink.clone()));
 
     sink.status(Status::Connecting);
     loop {
         match eventloop.poll().await {
             Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
                 sink.status(Status::Connected);
-                // Clean session: renew subscriptions after every (re)connect. Sent
-                // from a task so a full request queue cannot block or drop them.
-                let (client, filters) = (client.clone(), filters.clone());
-                tokio::spawn(async move { client.subscribe_many(filters).await });
+                // Renew subscriptions after every (re)connect. Sent from a task so
+                // a full request queue cannot block the event loop or drop them.
+                let (client, filters, qos) = (client.clone(), filters.lock().expect("filters").clone(), profile.qos);
+                tokio::spawn(async move { client.subscribe(&filters, qos).await });
             }
             Ok(rumqttc::Event::Incoming(Packet::SubAck(ack))) => {
                 let failed = ack.return_codes.iter().filter(|c| **c == SubscribeReasonCode::Failure).count();
@@ -323,42 +560,26 @@ async fn run_v3(profile: Profile, mut commands: tmpsc::UnboundedReceiver<Command
     sink.status(Status::Disconnected);
 }
 
-async fn run_v5(profile: Profile, mut commands: tmpsc::UnboundedReceiver<Command>, sink: Sink) {
-    use rumqttc::v5::mqttbytes::v5::{Filter, Packet as P5, SubscribeReasonCode};
-    use rumqttc::v5::{AsyncClient as Client5, Event as E5, MqttOptions as Options5};
+async fn run_v5(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, sink: Sink) {
+    use rumqttc::v5::mqttbytes::v5::{Packet as P5, SubscribeReasonCode};
+    use rumqttc::v5::{AsyncClient as Client5, Event as E5};
 
-    let mut opts = Options5::new(profile.effective_client_id(), profile.host.trim(), profile.port);
-    opts.set_keep_alive(Duration::from_secs(30));
-    opts.set_max_packet_size(Some(MAX_PACKET as u32));
-    // Topic aliases stay off (topic_alias_max unset): with them enabled, the
-    // e2e test against rumqttd lost every message after the first one.
-    if !profile.username.is_empty() {
-        opts.set_credentials(profile.username.clone(), profile.password.clone());
-    }
-    if profile.tls {
-        opts.set_transport(Transport::tls_with_default_config());
-    }
+    let opts = match options_v5(&profile) {
+        Ok(o) => o,
+        Err(e) => return sink.status(Status::Error(e)),
+    };
     let (client, mut eventloop) = Client5::new(opts, 256);
-    let filters: Vec<Filter> = profile.filters().into_iter().map(|f| Filter::new(f, to_qos5(profile.qos))).collect();
-
-    let publisher = client.clone();
-    tokio::spawn(async move {
-        while let Some(Command::Publish { topic, payload, qos, retain, props }) = commands.recv().await {
-            let _ = match props {
-                Some(p) => publisher.publish_with_properties(topic, to_qos5(qos), retain, payload, p.to_v5()).await,
-                None => publisher.publish(topic, to_qos5(qos), retain, payload).await,
-            };
-        }
-        let _ = publisher.disconnect().await;
-    });
+    let client = Client::V5(client);
+    let filters = Arc::new(Mutex::new(profile.filters()));
+    tokio::spawn(command_loop(client.clone(), commands, filters.clone(), profile.qos, sink.clone()));
 
     sink.status(Status::Connecting);
     loop {
         match eventloop.poll().await {
             Ok(E5::Incoming(P5::ConnAck(_))) => {
                 sink.status(Status::Connected);
-                let (client, filters) = (client.clone(), filters.clone());
-                tokio::spawn(async move { client.subscribe_many(filters).await });
+                let (client, filters, qos) = (client.clone(), filters.lock().expect("filters").clone(), profile.qos);
+                tokio::spawn(async move { client.subscribe(&filters, qos).await });
             }
             Ok(E5::Incoming(P5::SubAck(ack))) => {
                 let failed: Vec<String> = ack
@@ -430,7 +651,18 @@ pub fn topic_matches(filter: &str, topic: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::topic_matches;
+    use super::{expand, topic_matches};
+
+    #[test]
+    fn placeholders() {
+        assert_eq!(expand("plain", 3), "plain");
+        assert_eq!(expand("t/{n}", 7), "t/7");
+        let a = expand("{rand}-{rand}", 1);
+        let (x, y) = a.split_once('-').unwrap();
+        assert!(x.parse::<u32>().is_ok() && y.parse::<u32>().is_ok());
+        assert!(expand("{ts}", 1).parse::<i64>().unwrap() > 1_700_000_000_000);
+        assert!(expand("{iso}", 1).contains('T'));
+    }
 
     #[test]
     fn wildcards() {

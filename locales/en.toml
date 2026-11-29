@@ -79,6 +79,8 @@ bytes = "bytes"
 binary = "binary"
 
 [payload]
+decoded = "decoded {n} bytes:"
+not_base64 = "not valid Base64"
 empty = "(empty)"
 binary = "<{n} bytes binary>"
 truncated = "… truncated, message has {n} bytes"

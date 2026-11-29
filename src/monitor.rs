@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::config::{Profile, Protocol};
-use crate::mqtt::{now_ms, Backend, Incoming, Props, SharedInbox, Status, Waker};
+use crate::mqtt::{now_ms, Backend, Command, Incoming, Props, RepeatSpec, RepeatStatus, SharedInbox, Status, Waker};
 use crate::tree::{NodeId, TopicTree};
 
 /// Window for the per-topic rate.
@@ -58,6 +58,11 @@ pub struct Monitor {
     pub notice: Option<String>,
     /// Protocol of the current or last connection.
     pub protocol: Protocol,
+    /// While paused, messages wait in the inbox (bounded) and the view stays still.
+    pub paused: bool,
+    /// Current subscription filters, as entered.
+    pub filters: String,
+    pub repeat: Option<RepeatStatus>,
 }
 
 impl Monitor {
@@ -77,6 +82,9 @@ impl Monitor {
             connection: String::new(),
             notice: None,
             protocol: Protocol::V311,
+            paused: false,
+            filters: String::new(),
+            repeat: None,
         }
     }
 
@@ -94,6 +102,9 @@ impl Monitor {
         self.dropped = 0;
         self.notice = None;
         self.protocol = profile.protocol;
+        self.filters = profile.filters().join(" ");
+        self.repeat = None;
+        self.paused = false;
         let filters = profile.filters().join(" ");
         self.connection = if profile.is_mock() {
             format!("{} · {} · filter {filters}", profile.host.trim(), profile.protocol.label())
@@ -127,7 +138,12 @@ impl Monitor {
         let mut batch = std::mem::take(&mut self.spare);
         let status = {
             let mut inbox = self.inbox.lock().expect("inbox");
-            std::mem::swap(&mut inbox.messages, &mut batch);
+            if !self.paused {
+                std::mem::swap(&mut inbox.messages, &mut batch);
+            }
+            if let Some(r) = inbox.repeat.take() {
+                self.repeat = Some(r);
+            }
             self.dropped = inbox.dropped;
             if let Some(n) = inbox.notice.take() {
                 self.notice = Some(n);
@@ -154,6 +170,90 @@ impl Monitor {
         n
     }
 
+    /// Messages waiting in the inbox (while paused, or between frames).
+    pub fn pending(&self) -> usize {
+        self.inbox.lock().expect("inbox").messages.len()
+    }
+
+    /// Changes the subscription filters of the running connection.
+    pub fn set_filters(&mut self, text: &str) -> bool {
+        let filters: Vec<String> =
+            text.split([',', ' ', '\t', '\n']).filter(|f| !f.is_empty()).map(String::from).collect();
+        let filters = if filters.is_empty() { vec!["#".to_owned()] } else { filters };
+        self.filters = filters.join(" ");
+        self.backend.send(Command::SetFilters(filters))
+    }
+
+    pub fn start_repeat(&mut self, spec: RepeatSpec) -> bool {
+        self.repeat = Some(RepeatStatus { sent: 0, total: spec.count, running: true });
+        self.backend.send(Command::Repeat(spec))
+    }
+
+    pub fn stop_repeat(&self) {
+        self.backend.send(Command::StopRepeat);
+    }
+
+    /// Topics under `id` that are known to hold a retained message (a retained
+    /// copy was received), so deleting does not hit plain live topics.
+    pub fn retained_topics(&self, id: NodeId, subtree: bool) -> Vec<String> {
+        self.tree
+            .topics_under(id, subtree)
+            .into_iter()
+            .filter(|&t| {
+                let n = self.tree.node(t);
+                n.history.iter().any(|e| e.retain) && n.last().is_some_and(|e| !e.payload.is_empty())
+            })
+            .map(|t| self.tree.node(t).path.to_string())
+            .collect()
+    }
+
+    /// Clears retained messages by publishing empty retained payloads.
+    pub fn delete_retained(&self, topics: &[String]) -> usize {
+        topics.iter().filter(|t| self.publish((*t).clone(), Vec::new(), 1, true, None)).count()
+    }
+
+    /// Values of a numeric field over the stored history as (seconds, value).
+    pub fn series(&self, id: NodeId, path: &str) -> Vec<[f64; 2]> {
+        self.tree
+            .node(id)
+            .history
+            .iter()
+            .filter_map(|e| crate::analysis::extract(&e.payload, path).map(|v| [e.time_ms as f64 / 1000.0, v]))
+            .collect()
+    }
+
+    /// Writes the history of `id` (and its subtree) as JSON Lines, oldest first.
+    pub fn export(&self, id: NodeId, subtree: bool, path: &std::path::Path) -> std::io::Result<usize> {
+        use std::io::Write;
+        let mut entries: Vec<(&str, &crate::tree::Entry)> = Vec::new();
+        for t in self.tree.topics_under(id, subtree) {
+            let node = self.tree.node(t);
+            entries.extend(node.history.iter().map(|e| (&*node.path, e)));
+        }
+        entries.sort_unstable_by_key(|(_, e)| e.seq);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        for (topic, e) in &entries {
+            let mut obj = serde_json::Map::new();
+            obj.insert("topic".into(), (*topic).into());
+            obj.insert("time".into(), fmt::time(e.time_ms, "%Y-%m-%dT%H:%M:%S%.3f%:z").into());
+            obj.insert("qos".into(), e.qos.into());
+            obj.insert("retain".into(), e.retain.into());
+            match std::str::from_utf8(&e.payload) {
+                Ok(s) => obj.insert("payload".into(), s.into()),
+                Err(_) => obj.insert("payload_base64".into(), crate::decode::base64_encode(&e.payload).into()),
+            };
+            if let Some(p) = &e.props {
+                let rows: serde_json::Map<String, serde_json::Value> =
+                    fmt::props(p).into_iter().map(|(k, v)| (k.to_owned(), v.into())).collect();
+                obj.insert("properties".into(), rows.into());
+            }
+            serde_json::to_writer(&mut out, &obj)?;
+            out.write_all(b"\n")?;
+        }
+        out.flush()?;
+        Ok(entries.len())
+    }
+
     pub fn rate(&self) -> f64 {
         self.rate.per_second()
     }
@@ -171,6 +271,22 @@ impl Monitor {
 }
 
 /// Formatting helpers shared by the frontends.
+/// Where exports go: the user's download folder, else the home folder.
+pub fn export_path(profile: &str, topic: &str) -> std::path::PathBuf {
+    let dirs = directories::UserDirs::new();
+    let dir = dirs
+        .as_ref()
+        .and_then(|d| d.download_dir().map(|p| p.to_path_buf()))
+        .or_else(|| dirs.as_ref().map(|d| d.home_dir().to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let clean = |s: &str| -> String {
+        let c: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        c.trim_matches('_').chars().take(60).collect()
+    };
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    dir.join(format!("mqtt-{}-{}-{stamp}.jsonl", clean(profile), clean(topic)))
+}
+
 pub mod fmt {
     use chrono::{DateTime, Local};
 

@@ -9,7 +9,9 @@ use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::config::{Profile, Protocol};
-use crate::mqtt::{topic_matches, Command, Props, Sink, Status};
+use std::collections::HashMap;
+
+use crate::mqtt::{expand, topic_matches, Command, Props, RepeatSpec, RepeatStatus, Sink, Status};
 
 const RETAINED: &[(&str, &str)] = &[
     ("homeassistant/status", "online"),
@@ -20,41 +22,106 @@ const RETAINED: &[(&str, &str)] = &[
     ("$SYS/broker/version", "mock 1.0"),
 ];
 
-pub async fn run(profile: Profile, mut commands: UnboundedReceiver<Command>, sink: Sink) {
-    let filters = profile.filters();
-    let v5 = profile.protocol == Protocol::V5;
-    let deliver = |topic: String, payload: Vec<u8>, qos: u8, retain: bool, props: Option<Props>| {
-        if filters.iter().any(|f| topic_matches(f, &topic)) {
-            // Like a broker: delivered QoS is min(published, subscribed); 3.1.1 has no properties.
-            let props = props.filter(|p| v5 && !p.is_empty()).map(Box::new);
-            sink.message(topic, payload.into_boxed_slice(), qos.min(profile.qos), retain, props);
+/// What the mock delivers: subscription state and the retained store, like a broker.
+struct Broker<'a> {
+    sink: &'a Sink,
+    filters: Vec<String>,
+    sub_qos: u8,
+    v5: bool,
+    retained: HashMap<String, (Vec<u8>, u8, Option<Props>)>,
+}
+
+impl Broker<'_> {
+    fn deliver(&self, topic: &str, payload: &[u8], qos: u8, retain: bool, props: Option<&Props>) {
+        if self.filters.iter().any(|f| topic_matches(f, topic)) {
+            // Delivered QoS is min(published, subscribed); 3.1.1 has no properties.
+            let props = props.filter(|p| self.v5 && !p.is_empty()).map(|p| Box::new(p.clone()));
+            self.sink.message(topic.to_owned(), payload.into(), qos.min(self.sub_qos), retain, props);
         }
-    };
+    }
+
+    fn publish(&mut self, topic: String, payload: Vec<u8>, qos: u8, retain: bool, props: Option<Props>) {
+        if retain {
+            if payload.is_empty() {
+                self.retained.remove(&topic);
+            } else {
+                self.retained.insert(topic.clone(), (payload.clone(), qos, props.clone()));
+            }
+        }
+        // Live delivery has the retain flag cleared, as brokers do.
+        self.deliver(&topic, &payload, qos, false, props.as_ref());
+    }
+
+    fn set_filters(&mut self, new: Vec<String>) {
+        let added: Vec<String> = new.iter().filter(|f| !self.filters.contains(f)).cloned().collect();
+        self.filters = new;
+        for (topic, (payload, qos, props)) in &self.retained {
+            if added.iter().any(|f| topic_matches(f, topic)) {
+                let props = props.as_ref().filter(|p| self.v5 && !p.is_empty()).map(|p| Box::new(p.clone()));
+                self.sink.message(topic.clone(), payload.as_slice().into(), (*qos).min(self.sub_qos), true, props);
+            }
+        }
+    }
+}
+
+pub async fn run(profile: Profile, mut commands: UnboundedReceiver<Command>, sink: Sink) {
     let stress = profile.host.trim().eq_ignore_ascii_case("mock-stress");
+    let mut broker = Broker {
+        sink: &sink,
+        filters: Vec::new(),
+        sub_qos: profile.qos,
+        v5: profile.protocol == Protocol::V5,
+        retained: RETAINED.iter().map(|(t, p)| (t.to_string(), (p.as_bytes().to_vec(), 1, None))).collect(),
+    };
 
     sink.status(Status::Connecting);
     tokio::time::sleep(Duration::from_millis(400)).await;
     sink.status(Status::Connected);
-    for (topic, payload) in RETAINED {
-        deliver(topic.to_string(), payload.as_bytes().to_vec(), 1, true, None);
-    }
+    broker.set_filters(profile.filters());
 
     let period = if stress { Duration::from_millis(10) } else { Duration::from_millis(500) };
     let mut tick = tokio::time::interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut n: u64 = 0;
+    // Repeated publishing: spec, timer, messages sent.
+    let mut repeat: Option<(RepeatSpec, tokio::time::Interval, u64)> = None;
     loop {
         tokio::select! {
             _ = tick.tick() => {
                 let batch = if stress { stress_traffic(n) } else { traffic(n) };
                 for (topic, payload, qos) in batch {
                     let props = sample_props(&topic, n);
-                    deliver(topic, payload, qos, false, props);
+                    broker.deliver(&topic, &payload, qos, false, props.as_ref());
                 }
                 n += 1;
             }
+            _ = async { repeat.as_mut().expect("guarded").1.tick().await }, if repeat.is_some() => {
+                let (spec, _, sent) = repeat.as_mut().expect("guarded");
+                *sent += 1;
+                let (topic, payload) = (expand(&spec.topic, *sent), expand(&spec.payload, *sent));
+                let (qos, retain, props, total, done) = (spec.qos, spec.retain, spec.props.clone(), spec.count, *sent);
+                broker.publish(topic, payload.into_bytes(), qos, retain, props);
+                let finished = total > 0 && done >= total;
+                if finished || done % 10 == 0 {
+                    sink.repeat(RepeatStatus { sent: done, total, running: !finished });
+                }
+                if finished {
+                    repeat = None;
+                }
+            }
             cmd = commands.recv() => match cmd {
-                Some(Command::Publish { topic, payload, qos, retain, props }) => deliver(topic, payload, qos, retain, props),
+                Some(Command::Publish { topic, payload, qos, retain, props }) => broker.publish(topic, payload, qos, retain, props),
+                Some(Command::SetFilters(f)) => broker.set_filters(f),
+                Some(Command::Repeat(spec)) => {
+                    let mut timer = tokio::time::interval(Duration::from_millis(spec.interval_ms.max(1)));
+                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    repeat = Some((spec, timer, 0));
+                }
+                Some(Command::StopRepeat) => {
+                    if let Some((spec, _, sent)) = repeat.take() {
+                        sink.repeat(RepeatStatus { sent, total: spec.count, running: false });
+                    }
+                }
                 None => break,
             },
         }
