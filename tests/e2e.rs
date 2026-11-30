@@ -4,7 +4,7 @@
 //! TUI use, so everything below the UI is covered.
 
 use std::net::TcpListener;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mqtt_manager::config::{Profile, Protocol};
@@ -43,20 +43,29 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// One broker per test binary, with a plain v4 and v5 listener and a v4
-/// listener that requires a password.
+/// One broker per test (each test runs on its own thread), with plain v4, v5,
+/// WebSocket and TLS listeners and a v4 listener that requires a password.
+///
+/// Not one shared broker: rumqttd 0.19/0.20 can drop a new connection that
+/// reuses a just freed connection id, leaves a stale will handler behind and
+/// panics when the client reconnects with the same id. The poisoned lock then
+/// breaks every listener, so one hiccup failed random other tests.
 fn broker() -> &'static Ports {
-    static PORTS: std::sync::OnceLock<Ports> = std::sync::OnceLock::new();
-    static START: Once = Once::new();
-    let ports = PORTS.get_or_init(|| Ports {
-        v4: free_port(),
+    thread_local!(static PORTS: &'static Ports = start_broker());
+    PORTS.with(|p| *p)
+}
+
+fn start_broker() -> &'static Ports {
+    let v4 = free_port();
+    let ports: &'static Ports = Box::leak(Box::new(Ports {
+        v4,
         v5: free_port(),
         v4_auth: free_port(),
         ws: free_port(),
         tls: free_port(),
-        ca_file: std::env::temp_dir().join(format!("mqtt-manager-e2e-{}", std::process::id())).join("ca.pem"),
-    });
-    START.call_once(|| {
+        ca_file: std::env::temp_dir().join(format!("mqtt-manager-e2e-{}-{v4}", std::process::id())).join("ca.pem"),
+    }));
+    {
         let listener = |name: &str, port: u16, auth: &str| {
             format!(
                 r#"
@@ -115,7 +124,7 @@ fn broker() -> &'static Ports {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-    });
+    }
     ports
 }
 
