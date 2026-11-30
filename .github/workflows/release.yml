@@ -29,27 +29,65 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 22.04 keeps the glibc requirement low enough for older distributions.
+          # Ubuntu 22.04 keeps the glibc requirement low enough for older distributions.
           - os: ubuntu-22.04
             name: linux-x86_64
+            test: true
+          - os: ubuntu-22.04-arm
+            name: linux-arm64
+            test: true
           - os: windows-latest
             name: windows-x86_64
+            test: true
+          # Cross-compiled on x64: the binaries cannot run there, so no tests.
+          - os: windows-latest
+            name: windows-arm64
+            target: aarch64-pc-windows-msvc
+            test: false
+          # One binary for Apple silicon and Intel (lipo).
           - os: macos-latest
-            name: macos-arm64
+            name: macos-universal
+            test: true
     runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       GH_TOKEN: ${{ github.token }}
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target || (runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin') || '' }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libwayland-dev
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
-      - run: cargo build --release
+        with:
+          key: ${{ matrix.name }}
+      - if: matrix.test
+        run: cargo test --release
+
+      # All builds end up in bin/, so signing, packaging and attestations do not
+      # care how they were made.
+      - name: Build
+        shell: bash
+        run: |
+          mkdir -p bin
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cargo build --release --target aarch64-apple-darwin
+            cargo build --release --target x86_64-apple-darwin
+            for b in mqtt-manager mqtt-manager-tui; do
+              lipo -create -output "bin/$b" "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+              lipo -info "bin/$b"
+            done
+          elif [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --target "${{ matrix.target }}"
+            cp "target/${{ matrix.target }}/release/mqtt-manager$EXE" "target/${{ matrix.target }}/release/mqtt-manager-tui$EXE" bin/
+          else
+            cargo build --release
+            cp "target/release/mqtt-manager$EXE" "target/release/mqtt-manager-tui$EXE" bin/
+          fi
 
       # --- Windows code signing (SignPath), skipped until configured ---
       - name: Upload unsigned Windows executables
@@ -57,10 +95,10 @@ jobs:
         if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
         uses: actions/upload-artifact@v4
         with:
-          name: windows-unsigned
+          name: windows-unsigned-${{ matrix.name }}
           path: |
-            target/release/mqtt-manager.exe
-            target/release/mqtt-manager-tui.exe
+            bin/mqtt-manager.exe
+            bin/mqtt-manager-tui.exe
           if-no-files-found: error
       - name: Sign with SignPath
         if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
@@ -77,15 +115,15 @@ jobs:
         if: runner.os == 'Windows' && vars.SIGNPATH_ORGANIZATION_ID != ''
         shell: pwsh
         run: |
-          Copy-Item signed/mqtt-manager.exe, signed/mqtt-manager-tui.exe target/release/ -Force
-          Get-AuthenticodeSignature target/release/*.exe | Format-Table Status, Path
+          Copy-Item signed/mqtt-manager.exe, signed/mqtt-manager-tui.exe bin/ -Force
+          Get-AuthenticodeSignature bin/*.exe | Format-Table Status, Path
 
       - name: Package (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
           dir=mqtt-manager-$TAG-${{ matrix.name }}
           mkdir $dir
-          cp target/release/mqtt-manager target/release/mqtt-manager-tui README.md LICENSE $dir/
+          cp bin/mqtt-manager bin/mqtt-manager-tui README.md LICENSE $dir/
           tar czf $dir.tar.gz $dir
           shasum -a 256 $dir.tar.gz > $dir.tar.gz.sha256
           echo "ARCHIVE=$dir.tar.gz" >> $GITHUB_ENV
@@ -93,8 +131,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo install cargo-deb --locked
-          cargo deb --no-build --output "mqtt-manager_${TAG#v}_amd64.deb"
-          deb="mqtt-manager_${TAG#v}_amd64.deb"
+          deb="mqtt-manager_${TAG#v}_$(dpkg --print-architecture).deb"
+          cargo deb --no-build --output "$deb"
           sha256sum "$deb" > "$deb.sha256"
           echo "DEB=$deb" >> $GITHUB_ENV
       - name: Package (Windows)
@@ -103,7 +141,7 @@ jobs:
         run: |
           $dir = "mqtt-manager-$env:TAG-${{ matrix.name }}"
           New-Item -ItemType Directory $dir | Out-Null
-          Copy-Item target/release/mqtt-manager.exe, target/release/mqtt-manager-tui.exe, README.md, LICENSE $dir
+          Copy-Item bin/mqtt-manager.exe, bin/mqtt-manager-tui.exe, README.md, LICENSE $dir
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $dir.zip" | Out-File -Encoding ascii "$dir.zip.sha256"
@@ -111,31 +149,21 @@ jobs:
 
       # Provenance: proves which workflow run and commit built these files.
       # Verify with: gh attestation verify <file> --repo aikitori/mqtt-manager
-      - name: Attest build provenance (Linux)
+      - name: Attest build provenance
+        if: runner.os != 'Linux'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ env.ARCHIVE }}
+            bin/*
+      - name: Attest build provenance (with Debian package)
         if: runner.os == 'Linux'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             ${{ env.ARCHIVE }}
             ${{ env.DEB }}
-            target/release/mqtt-manager
-            target/release/mqtt-manager-tui
-      - name: Attest build provenance (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            ${{ env.ARCHIVE }}
-            target/release/mqtt-manager
-            target/release/mqtt-manager-tui
-      - name: Attest build provenance (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            ${{ env.ARCHIVE }}
-            target/release/mqtt-manager.exe
-            target/release/mqtt-manager-tui.exe
+            bin/*
 
       - name: Upload to release
         shell: bash

@@ -6,6 +6,7 @@
 ![Rust](https://img.shields.io/badge/rust-stable-orange.svg)
 ![MQTT](https://img.shields.io/badge/MQTT-3.1.1%20%7C%205-660066.svg)
 ![platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey.svg)
+![arch](https://img.shields.io/badge/arch-x86__64%20%7C%20arm64-lightgrey.svg)
 
 An MQTT client for developers, with a desktop GUI and a terminal UI. Watch a broker as a live topic tree,
 inspect the history of every topic and publish messages, over MQTT 3.1.1 or MQTT 5.
@@ -59,10 +60,10 @@ Download from the [latest release](https://github.com/aikitori/mqtt-manager/rele
 
 | File | |
 |---|---|
-| `mqtt-manager_<version>_amd64.deb` | Debian/Ubuntu package (`sudo apt install ./mqtt-manager_*.deb`), with desktop entry |
-| `…-linux-x86_64.tar.gz` | Linux binaries (glibc 2.35 or newer) |
-| `…-windows-x86_64.zip` | Windows binaries |
-| `…-macos-arm64.tar.gz` | macOS binaries for Apple silicon (unsigned: `xattr -d com.apple.quarantine mqtt-manager*`) |
+| `mqtt-manager_<version>_amd64.deb`, `…_arm64.deb` | Debian/Ubuntu package with desktop entry (`sudo apt install ./mqtt-manager_*.deb`) |
+| `…-linux-x86_64.tar.gz`, `…-linux-arm64.tar.gz` | Linux binaries (glibc 2.35 or newer), arm64 e.g. for Raspberry Pi OS 64-bit |
+| `…-windows-x86_64.zip`, `…-windows-arm64.zip` | Windows binaries |
+| `…-macos-universal.tar.gz` | macOS binaries for Apple silicon and Intel (unsigned: `xattr -d com.apple.quarantine mqtt-manager*`) |
 
 Or build from source:
 
