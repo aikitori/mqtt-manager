@@ -520,11 +520,15 @@ impl App {
             self.new_profile(None);
         }
         if active {
-            if ui.button(t!("action.disconnect")).clicked() {
+            if ui.button(format!("■ {}", t!("action.disconnect"))).clicked() {
                 self.disconnect();
             }
-        } else if ui.button(t!("action.connect")).clicked() {
-            self.connect();
+        } else {
+            // The main action when idle: filled green so it stands out next to the small profile buttons.
+            let text = RichText::new(format!("▶ {}", t!("action.connect"))).strong().color(Color32::WHITE);
+            if ui.add(egui::Button::new(text).fill(Color32::from_rgb(30, 130, 70))).clicked() {
+                self.connect();
+            }
         }
         let (text, color) = match &self.tab.mon.status {
             Status::Disconnected => (t!("status.disconnected").to_owned(), ui.visuals().weak_text_color()),
