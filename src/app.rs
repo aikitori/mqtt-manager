@@ -637,6 +637,7 @@ impl App {
                 ui.label(
                     RichText::new(t!(
                         "bar.timings",
+                        version = env!("CARGO_PKG_VERSION"),
                         frame = format!("{:.1}", self.timings.frame.as_secs_f64() * 1000.0),
                         n = self.tab.mon.ingest_batch,
                         ingest = format!("{:.2}", self.tab.mon.ingest_time.as_secs_f64() * 1000.0)

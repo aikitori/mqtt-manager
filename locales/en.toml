@@ -17,8 +17,8 @@ rate = "{rate} msg/s"
 memory = "memory {used} / {budget}"
 dropped = "{n} dropped (UI too slow)"
 last_minutes = "last 1 / 5 / 15 min: {m1} / {m5} / {m15}"
-timings = "frame {frame} ms · ingest {n} msg in {ingest} ms"
-timings_tui = "draw {frame} ms · ingest {n} in {ingest} ms · ? help"
+timings = "v{version} · frame {frame} ms · ingest {n} msg in {ingest} ms"
+timings_tui = "v{version} · draw {frame} ms · ingest {n} in {ingest} ms · ? help"
 
 [action]
 connect = "Connect"

@@ -1264,6 +1264,7 @@ impl Tui {
             "{} ",
             t!(
                 "bar.timings_tui",
+                version = env!("CARGO_PKG_VERSION"),
                 frame = format!("{:.1}", self.draw_time.as_secs_f64() * 1000.0),
                 n = self.tab.mon.ingest_batch,
                 ingest = format!("{:.2}", self.tab.mon.ingest_time.as_secs_f64() * 1000.0)
