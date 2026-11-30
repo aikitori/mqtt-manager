@@ -1100,7 +1100,9 @@ impl App {
                                     },
                                 );
                             }
-                            let plot = egui_plot::Plot::new(("chart", self.tab.uid)).height(110.0).allow_scroll(false);
+                            // A quarter of the window height, so the chart grows with large windows.
+                            let height = (ui.ctx().screen_rect().height() * 0.25).max(110.0);
+                            let plot = egui_plot::Plot::new(("chart", self.tab.uid)).height(height).allow_scroll(false);
                             if let Some(rows) = in_msg {
                                 let points = rows.series.iter().find(|s| s.0 == field).map(|s| s.1.clone());
                                 let line =
