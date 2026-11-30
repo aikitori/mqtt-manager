@@ -159,10 +159,11 @@ fn wait(mon: &mut Monitor, what: &str, mut done: impl FnMut(&Monitor) -> bool) {
 }
 
 fn connected(mon: &mut Monitor, p: &Profile) {
+    let before = mon.subacks;
     mon.connect(p);
     wait(mon, "connect", |m| m.status == Status::Connected);
-    // Subscriptions are sent after CONNACK; give the broker a moment to apply them.
-    std::thread::sleep(Duration::from_millis(200));
+    // Subscriptions are sent after CONNACK: wait for the broker's SUBACK, not a fixed time.
+    wait(mon, "subscription", |m| m.subacks > before);
 }
 
 fn last_payload(mon: &Monitor, topic: &str) -> Option<Vec<u8>> {

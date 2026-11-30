@@ -202,6 +202,8 @@ pub struct Inbox {
     pub repeat: Option<RepeatStatus>,
     /// Filters the connection fell back to after a rejected change.
     pub reverted: Option<Vec<String>>,
+    /// Subscription acknowledgements received so far (never reset).
+    pub subacks: u64,
     /// Every received message, also while paused or dropped.
     pub window: Window,
 }
@@ -249,6 +251,14 @@ impl Sink {
             inbox.notice = Some(text);
         }
         (self.waker)(Wake::Now);
+    }
+
+    /// The broker acknowledged a subscription.
+    pub fn subscribed(&self) {
+        let mut inbox = self.inbox.lock().expect("inbox");
+        if inbox.generation == self.generation {
+            inbox.subacks += 1;
+        }
     }
 
     pub fn filters_reverted(&self, filters: Vec<String>) {
@@ -640,6 +650,7 @@ async fn run_v3(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
             }
             Ok(rumqttc::Event::Incoming(Packet::SubAck(ack))) => {
                 subs.lock().expect("subs").previous = None;
+                sink.subscribed();
                 let failed = ack.return_codes.iter().filter(|c| **c == SubscribeReasonCode::Failure).count();
                 if failed > 0 {
                     sink.notice(crate::t!("mqtt.sub_rejected", n = failed));
@@ -693,6 +704,7 @@ async fn run_v5(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
             }
             Ok(E5::Incoming(P5::SubAck(ack))) => {
                 subs.lock().expect("subs").previous = None;
+                sink.subscribed();
                 let failed: Vec<String> = ack
                     .return_codes
                     .iter()

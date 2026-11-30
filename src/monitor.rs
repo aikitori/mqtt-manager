@@ -47,6 +47,8 @@ pub struct Monitor {
     pub status: Status,
     pub tree: TopicTree,
     /// Messages the inbox dropped because the frontend fell behind.
+    /// Subscription acknowledgements from the broker (see `Inbox::subacks`).
+    pub subacks: u64,
     pub dropped: u64,
     pub history_limit: usize,
     /// Duration and size of the last non-empty ingest.
@@ -83,6 +85,7 @@ impl Monitor {
             status: Status::Disconnected,
             tree: TopicTree::new(budget),
             dropped: 0,
+            subacks: 0,
             history_limit,
             ingest_time: Duration::ZERO,
             ingest_batch: 0,
@@ -172,6 +175,7 @@ impl Monitor {
             }
             self.last_minutes = inbox.window.sums((now_ms() / 1000) as u64);
             self.dropped = inbox.dropped;
+            self.subacks = inbox.subacks;
             if let Some(n) = inbox.notice.take() {
                 self.notice = Some(n);
             }
