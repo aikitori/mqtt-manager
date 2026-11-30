@@ -109,6 +109,8 @@ title = "Changes since previous ({n})"
 [chart]
 title = "Chart"
 seconds = "seconds"
+open = "Chart …"
+hint = "Opens the chart in its own window. Clicking a key in the payload charts that field."
 
 [tree]
 title = "topics ({n})"

@@ -113,8 +113,8 @@ struct Tab {
     chart: Option<(NodeId, u64, String, Vec<[f64; 2]>)>,
     /// (message seq, series inside a top-level JSON array payload).
     rows_chart: Option<(u64, Option<mqtt_manager::analysis::Rows>)>,
-    /// A key was clicked in the payload: open the chart on the next frame.
-    chart_open: bool,
+    /// The chart window is open (button, or a key clicked in the payload).
+    chart_window: bool,
     show_repeat: bool,
     repeat_interval: u64,
     repeat_count: u64,
@@ -150,7 +150,7 @@ impl Tab {
             chart_field: None,
             chart: None,
             rows_chart: None,
-            chart_open: false,
+            chart_window: false,
             show_repeat: false,
             repeat_interval: 1000,
             repeat_count: 10,
@@ -1078,12 +1078,16 @@ impl App {
                     None => Vec::new(),
                 };
                 if !fields.is_empty() {
-                    let open = std::mem::take(&mut self.tab.chart_open);
-                    egui::CollapsingHeader::new(RichText::new(t!("chart.title")).small())
-                        .id_salt("msg_chart")
-                        .default_open(true)
-                        .open(open.then_some(true))
-                        .show(ui, |ui| {
+                    let button = ui.small_button(t!("chart.open")).on_hover_text(t!("chart.hint"));
+                    if button.clicked() {
+                        self.tab.chart_window = !self.tab.chart_window;
+                    }
+                    // Own window: movable and resizable, the details keep their room for the payload.
+                    egui::Window::new(format!("{} · {path}", t!("chart.title")))
+                        .id(egui::Id::new(("chart_window", self.tab.uid)))
+                        .open(&mut self.tab.chart_window)
+                        .default_size([640.0, 320.0])
+                        .show(ui.ctx(), |ui| {
                             let field = match &self.tab.chart_field {
                                 Some(f) if fields.contains(f) => f.clone(),
                                 _ => fields[0].clone(),
@@ -1100,9 +1104,8 @@ impl App {
                                     },
                                 );
                             }
-                            // A quarter of the window height, so the chart grows with large windows.
-                            let height = (ui.ctx().screen_rect().height() * 0.25).max(110.0);
-                            let plot = egui_plot::Plot::new(("chart", self.tab.uid)).height(height).allow_scroll(false);
+                            // Fills the window, so resizing the window resizes the chart.
+                            let plot = egui_plot::Plot::new(("chart", self.tab.uid)).allow_scroll(false);
                             if let Some(rows) = in_msg {
                                 let points = rows.series.iter().find(|s| s.0 == field).map(|s| s.1.clone());
                                 let line =
@@ -1150,7 +1153,7 @@ impl App {
                 let key = clicked.and_then(|c| mqtt_manager::analysis::key_at(text, c.primary.ccursor.index));
                 if let Some(f) = key.and_then(|k| mqtt_manager::analysis::field_for_key(&fields, &k)) {
                     self.tab.chart_field = Some(f.clone());
-                    self.tab.chart_open = true;
+                    self.tab.chart_window = true;
                 }
             });
 
