@@ -19,7 +19,7 @@ fn json(payload: &[u8]) -> Option<Value> {
     serde_json::from_str(s).ok()
 }
 
-/// Flattens JSON to (path, leaf) pairs, e.g. `ENERGY.Power`, `list[2]`.
+/// Flattens JSON to (path, leaf) pairs, e.g. `energy.power`, `list[2]`.
 fn flatten<'a>(prefix: &str, v: &'a Value, out: &mut Vec<(String, &'a Value)>) {
     if out.len() >= 4 * MAX_FIELDS {
         return;
@@ -253,10 +253,10 @@ mod tests {
 
     #[test]
     fn numbers() {
-        let p = br#"{"ENERGY":{"Power":54,"Total":1.5},"on":true,"name":"x","list":[1,2]}"#;
+        let p = br#"{"energy":{"power":54,"total":1.5},"on":true,"name":"x","list":[1,2]}"#;
         let fields = numeric_fields(p);
-        assert_eq!(fields, ["ENERGY.Power", "ENERGY.Total", "on", "list[0]", "list[1]"]);
-        assert_eq!(extract(p, "ENERGY.Power"), Some(54.0));
+        assert_eq!(fields, ["energy.power", "energy.total", "on", "list[0]", "list[1]"]);
+        assert_eq!(extract(p, "energy.power"), Some(54.0));
         assert_eq!(extract(p, "on"), Some(1.0));
         assert_eq!(extract(p, "list[1]"), Some(2.0));
         assert_eq!(extract(p, "name"), None);

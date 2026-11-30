@@ -141,7 +141,7 @@ protocol = "5"         # "3.1.1" or "5"
 tls = true
 username = "viewer"
 password = ""          # stored in plain text
-topics = "home/#, zigbee2mqtt/#"
+topics = "home/#, devices/#"
 qos = 0                # subscription QoS
 ca_file = ""           # extra CA (PEM); cert_file / key_file for mutual TLS
 tls_insecure = false   # accept any server certificate (self-signed test brokers only)
@@ -197,7 +197,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 The GUI can capture itself for screenshots:
-`MQTT_MANAGER_SCREENSHOT=out.ppm MQTT_MANAGER_PROFILE=mock MQTT_MANAGER_SELECT=zigbee2mqtt/motion_hall mqtt-manager`
+`MQTT_MANAGER_SCREENSHOT=out.ppm MQTT_MANAGER_PROFILE=mock MQTT_MANAGER_SELECT=devices/motion1 mqtt-manager`
 (add `MQTT_MANAGER_PROFILES=1` to open the profile window). It connects, waits a few seconds, writes a PPM
 and exits.
 

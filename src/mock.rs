@@ -14,10 +14,10 @@ use std::collections::HashMap;
 use crate::mqtt::{expand, topic_matches, Command, Props, RepeatSpec, RepeatStatus, Sink, Status};
 
 const RETAINED: &[(&str, &str)] = &[
-    ("homeassistant/status", "online"),
-    ("devices/esp-dht/availability", "online"),
-    ("devices/esp-dht/config", r#"{"name":"DHT living room","model":"ESP32","sw":"2024.10.1"}"#),
-    ("zigbee2mqtt/bridge/state", r#"{"state":"online"}"#),
+    ("bridge/status", "online"),
+    ("devices/sensor1/availability", "online"),
+    ("devices/sensor1/config", r#"{"name":"Sensor 1","model":"demo","sw":"1.0.0"}"#),
+    ("bridge/state", r#"{"state":"online"}"#),
     ("deep/a/b/c/d/e/f", "deeply nested"),
     ("$SYS/broker/version", "mock 1.0"),
     // A series inside one payload: [Unix seconds, values] rows, charted from the array.
@@ -138,7 +138,7 @@ pub async fn run(profile: Profile, mut commands: UnboundedReceiver<Command>, sin
 
 /// MQTT 5 properties for some sample topics (dropped for 3.1.1 profiles).
 fn sample_props(topic: &str, n: u64) -> Option<Props> {
-    if topic.starts_with("zigbee2mqtt/") || topic.starts_with("tasmota/") {
+    if topic.starts_with("devices/") {
         Some(Props {
             content_type: Some("application/json".into()),
             message_expiry: Some(300),
@@ -203,24 +203,24 @@ fn traffic(n: u64) -> Vec<(String, Vec<u8>, u8)> {
     }
     if n.is_multiple_of(5) {
         out.push((
-            "zigbee2mqtt/motion_hall".into(),
+            "devices/motion1".into(),
             json(json!({
                 "occupancy": noise(n, "occ") > 0.6,
                 "battery": 87,
-                "linkquality": 100 + (noise(n, "lq") * 80.0) as u32,
+                "signal": 100 + (noise(n, "lq") * 80.0) as u32,
             })),
             0,
         ));
     }
     if n.is_multiple_of(10) {
         out.push((
-            "tasmota/plug1/tele/SENSOR".into(),
+            "devices/plug1/power".into(),
             json(json!({
-                "Time": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
-                "ENERGY": {
-                    "Power": (40.0 + noise(n, "p") * 30.0).round(),
-                    "Voltage": 231,
-                    "Total": round1(123.4 + t / 1000.0),
+                "time": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+                "energy": {
+                    "power": (40.0 + noise(n, "p") * 30.0).round(),
+                    "voltage": 230,
+                    "total": round1(123.4 + t / 1000.0),
                 },
             })),
             0,

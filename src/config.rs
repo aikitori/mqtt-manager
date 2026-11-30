@@ -299,8 +299,8 @@ mod tests {
 
     #[test]
     fn filters_split_and_default() {
-        let mut p = Profile { topics: "home/#, zigbee2mqtt/+/state  tele/#".into(), ..Profile::default() };
-        assert_eq!(p.filters(), ["home/#", "zigbee2mqtt/+/state", "tele/#"]);
+        let mut p = Profile { topics: "home/#, devices/+/state  tele/#".into(), ..Profile::default() };
+        assert_eq!(p.filters(), ["home/#", "devices/+/state", "tele/#"]);
         p.topics = "  ".into();
         assert_eq!(p.filters(), ["#"]);
     }
