@@ -674,6 +674,12 @@ async fn run_v3(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
                 revert_unconfirmed(&subs, &sink);
                 sink.status(Status::Error(describe_error(&e.to_string())));
                 tokio::time::sleep(RECONNECT_DELAY).await;
+                // Fresh options mean a fresh random client id for clean sessions (fixed and
+                // persistent ids stay): a broker that kept a stale entry for the old id cannot trip
+                // over it (rumqttd panics there and then drops every new connection).
+                if let Ok(o) = options_v3(&profile) {
+                    eventloop.mqtt_options = o;
+                }
                 sink.status(Status::Connecting);
             }
         }
@@ -738,6 +744,12 @@ async fn run_v5(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
                 revert_unconfirmed(&subs, &sink);
                 sink.status(Status::Error(describe_error(&e.to_string())));
                 tokio::time::sleep(RECONNECT_DELAY).await;
+                // Fresh options mean a fresh random client id for clean sessions (fixed and
+                // persistent ids stay): a broker that kept a stale entry for the old id cannot trip
+                // over it (rumqttd panics there and then drops every new connection).
+                if let Ok(o) = options_v5(&profile) {
+                    eventloop.options = o;
+                }
                 sink.status(Status::Connecting);
             }
         }
