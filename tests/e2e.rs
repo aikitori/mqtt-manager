@@ -39,8 +39,20 @@ fn test_certs(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf,
     paths
 }
 
+/// A port no other broker of this run gets. Not bind(0): with a broker per test, two listeners
+/// could be handed the same just released port and a client then reached the wrong broker.
+/// Ports come from below the ephemeral ranges (Linux 32768+, Windows and macOS 49152+), counted
+/// up from a block per process, and are checked once by binding.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 40) as u16 * 300;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 300;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// One broker per test (each test runs on its own thread), with plain v4, v5,
