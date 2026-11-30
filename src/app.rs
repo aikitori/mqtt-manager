@@ -1414,274 +1414,292 @@ impl App {
     fn profiles_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_profiles;
         let mut save = false;
-        // At large UI scale the window is taller than the screen: scroll so the scale slider stays reachable.
-        let window = egui::Window::new(t!("profiles.title")).open(&mut open).resizable(false).collapsible(false);
-        window.scroll(true).show(ctx, |ui| {
-            // Which profile is edited, and the actions on profiles, in one row.
-            let mut action = None;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(t!("profiles.editing")).strong());
-                let current = self.config.profiles.get(self.edit).map_or(String::new(), |p| p.name.clone());
-                egui::ComboBox::from_id_salt("edit_profile").selected_text(current).width(200.0).show_ui(ui, |ui| {
-                    for (i, p) in self.config.profiles.iter().enumerate() {
-                        ui.selectable_value(&mut self.edit, i, p.name.as_str());
-                    }
-                });
-                if ui.button(t!("profiles.new_button")).clicked() {
-                    action = Some(0);
-                }
-                if ui.button(t!("profiles.duplicate")).clicked() {
-                    action = Some(1);
-                }
-                let can_delete = self.config.profiles.len() > 1;
-                if ui.add_enabled(can_delete, egui::Button::new(t!("action.delete"))).clicked() {
-                    action = Some(2);
-                }
-            });
-            match action {
-                Some(0) => self.new_profile(None),
-                Some(1) => self.new_profile(Some(self.edit)),
-                Some(2) => self.delete_profile(self.edit),
-                _ => {}
-            }
-            ui.separator();
-            self.edit = self.edit.min(self.config.profiles.len() - 1);
-            let p = &mut self.config.profiles[self.edit];
-            let field = 320.0;
-            egui::Grid::new("profile_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label(t!("profiles.name"));
-                ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field));
-                ui.end_row();
-                ui.label(t!("profiles.host"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut p.host).hint_text(t!("profiles.host_hint")).desired_width(field),
-                );
-                ui.end_row();
-                ui.label(t!("profiles.port"));
-                ui.add(egui::DragValue::new(&mut p.port));
-                ui.end_row();
-                ui.label(t!("profiles.protocol"));
+        // At large UI scale the window outgrows the screen: scroll so the scale slider stays reachable.
+        let screen = ctx.screen_rect().size();
+        egui::Window::new(t!("profiles.title")).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            let (w, h) = (screen.x - 40.0, screen.y - 80.0);
+            // min_scrolled_height: use the screen height when needed, else shrink to the content.
+            let scroll = egui::ScrollArea::both().max_width(w).max_height(h).min_scrolled_height(h);
+            scroll.show(ui, |ui| {
+                // Which profile is edited, and the actions on profiles, in one row.
+                let mut action = None;
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut p.protocol, Protocol::V311, Protocol::V311.label());
-                    ui.radio_value(&mut p.protocol, Protocol::V5, Protocol::V5.label());
-                });
-                ui.end_row();
-                ui.label(t!("profiles.tls"));
-                ui.checkbox(&mut p.tls, t!("profiles.tls_hint"));
-                ui.end_row();
-                ui.label(t!("profiles.username"));
-                ui.add(egui::TextEdit::singleline(&mut p.username).desired_width(field));
-                ui.end_row();
-                ui.label(t!("profiles.password"));
-                ui.add(egui::TextEdit::singleline(&mut p.password).password(true).desired_width(field));
-                ui.end_row();
-                ui.label(t!("profiles.client_id"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut p.client_id)
-                        .hint_text(t!("profiles.client_id_hint"))
-                        .desired_width(field),
-                );
-                ui.end_row();
-                ui.label(t!("profiles.filter"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut p.topics)
-                        .hint_text(t!("profiles.filter_hint"))
-                        .desired_width(field),
-                );
-                ui.end_row();
-                ui.label(t!("profiles.sub_qos"));
-                egui::ComboBox::from_id_salt("sub_qos").width(field).selected_text(p.qos.to_string()).show_ui(
-                    ui,
-                    |ui| {
-                        ui.selectable_value(&mut p.qos, 0, t!("profiles.qos0"));
-                        ui.selectable_value(&mut p.qos, 1, t!("profiles.qos1"));
-                        ui.selectable_value(&mut p.qos, 2, t!("profiles.qos2"));
-                    },
-                );
-                ui.end_row();
-            });
-            egui::CollapsingHeader::new(t!("profiles.tls_section")).id_salt("tls_section").show(ui, |ui| {
-                egui::Grid::new("tls_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    for (label, value, hint) in [
-                        (t!("profiles.ca_file"), &mut p.ca_file, t!("profiles.ca_file_hint")),
-                        (t!("profiles.cert_file"), &mut p.cert_file, t!("profiles.pem_hint")),
-                        (t!("profiles.key_file"), &mut p.key_file, t!("profiles.pem_hint")),
-                    ] {
-                        ui.label(label);
-                        ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(field));
-                        ui.end_row();
+                    ui.label(RichText::new(t!("profiles.editing")).strong());
+                    let current = self.config.profiles.get(self.edit).map_or(String::new(), |p| p.name.clone());
+                    egui::ComboBox::from_id_salt("edit_profile").selected_text(current).width(200.0).show_ui(
+                        ui,
+                        |ui| {
+                            for (i, p) in self.config.profiles.iter().enumerate() {
+                                ui.selectable_value(&mut self.edit, i, p.name.as_str());
+                            }
+                        },
+                    );
+                    if ui.button(t!("profiles.new_button")).clicked() {
+                        action = Some(0);
                     }
-                    ui.label("");
-                    let warn = ui.visuals().warn_fg_color;
-                    ui.checkbox(&mut p.tls_insecure, RichText::new(t!("profiles.insecure")).color(warn))
-                        .on_hover_text(t!("profiles.insecure_hint"));
-                    ui.end_row();
-                });
-            });
-            egui::CollapsingHeader::new(t!("profiles.connection_section")).id_salt("conn_section").show(ui, |ui| {
-                egui::Grid::new("conn_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label(t!("profiles.websocket"));
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut p.websocket, "");
-                        ui.add_enabled(p.websocket, egui::TextEdit::singleline(&mut p.ws_path).desired_width(120.0));
-                    });
-                    ui.end_row();
-                    ui.label(t!("profiles.keep_alive"));
-                    ui.add(egui::DragValue::new(&mut p.keep_alive).range(5..=3600).suffix(" s"));
-                    ui.end_row();
-                    ui.label(t!("profiles.session"));
-                    ui.checkbox(&mut p.clean_session, t!("profiles.clean_session"))
-                        .on_hover_text(t!("profiles.clean_session_hint"));
-                    ui.end_row();
-                    if p.protocol == Protocol::V5 {
-                        ui.label(t!("profiles.session_expiry"));
-                        ui.add(egui::DragValue::new(&mut p.session_expiry).suffix(" s"));
-                        ui.end_row();
+                    if ui.button(t!("profiles.duplicate")).clicked() {
+                        action = Some(1);
+                    }
+                    let can_delete = self.config.profiles.len() > 1;
+                    if ui.add_enabled(can_delete, egui::Button::new(t!("action.delete"))).clicked() {
+                        action = Some(2);
                     }
                 });
-            });
-            egui::CollapsingHeader::new(t!("profiles.will_section")).id_salt("will_section").show(ui, |ui| {
-                egui::Grid::new("will_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label(t!("profiles.will_topic"));
+                match action {
+                    Some(0) => self.new_profile(None),
+                    Some(1) => self.new_profile(Some(self.edit)),
+                    Some(2) => self.delete_profile(self.edit),
+                    _ => {}
+                }
+                ui.separator();
+                self.edit = self.edit.min(self.config.profiles.len() - 1);
+                let p = &mut self.config.profiles[self.edit];
+                let field = 320.0;
+                egui::Grid::new("profile_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label(t!("profiles.name"));
+                    ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field));
+                    ui.end_row();
+                    ui.label(t!("profiles.host"));
                     ui.add(
-                        egui::TextEdit::singleline(&mut p.will_topic)
-                            .hint_text(t!("profiles.will_hint"))
+                        egui::TextEdit::singleline(&mut p.host)
+                            .hint_text(t!("profiles.host_hint"))
                             .desired_width(field),
                     );
                     ui.end_row();
-                    ui.label(t!("profiles.will_payload"));
-                    ui.add(egui::TextEdit::singleline(&mut p.will_payload).desired_width(field));
+                    ui.label(t!("profiles.port"));
+                    ui.add(egui::DragValue::new(&mut p.port));
                     ui.end_row();
-                    ui.label("");
+                    ui.label(t!("profiles.protocol"));
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("will_qos").selected_text(format!("QoS {}", p.will_qos)).show_ui(
-                            ui,
-                            |ui| {
-                                for q in 0..=2u8 {
-                                    ui.selectable_value(&mut p.will_qos, q, format!("QoS {q}"));
-                                }
-                            },
-                        );
-                        ui.checkbox(&mut p.will_retain, t!("publish.retain"));
+                        ui.radio_value(&mut p.protocol, Protocol::V311, Protocol::V311.label());
+                        ui.radio_value(&mut p.protocol, Protocol::V5, Protocol::V5.label());
                     });
                     ui.end_row();
-                });
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new(t!("profiles.mock_hint")).small().weak());
-            if let Some(path) = mqtt_manager::config::path() {
-                let path = path.display().to_string();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(t!("profiles.config_file")).small().weak());
-                    ui.add(egui::Label::new(RichText::new(&path).monospace().small()).selectable(true));
-                    if ui.small_button(t!("action.copy")).clicked() {
-                        ui.output_mut(|o| o.copied_text = path.clone());
-                    }
-                });
-            }
-            ui.label(RichText::new(t!("profiles.password_hint")).small().weak());
-            ui.separator();
-            ui.label(RichText::new(t!("profiles.general")).strong());
-            egui::Grid::new("limits").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label(t!("profiles.theme"));
-                ui.horizontal(|ui| {
-                    let before = self.config.theme;
-                    ui.radio_value(&mut self.config.theme, Theme::System, t!("profiles.theme_system"));
-                    ui.radio_value(&mut self.config.theme, Theme::Light, t!("profiles.theme_light"));
-                    ui.radio_value(&mut self.config.theme, Theme::Dark, t!("profiles.theme_dark"));
-                    if self.config.theme != before {
-                        apply_theme(ui.ctx(), self.config.theme);
-                    }
-                });
-                ui.end_row();
-                ui.label(t!("profiles.scale"));
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::Slider::new(&mut self.config.ui_scale, 0.5..=3.0)
-                            .step_by(0.05)
-                            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                    ui.label(t!("profiles.tls"));
+                    ui.checkbox(&mut p.tls, t!("profiles.tls_hint"));
+                    ui.end_row();
+                    ui.label(t!("profiles.username"));
+                    ui.add(egui::TextEdit::singleline(&mut p.username).desired_width(field));
+                    ui.end_row();
+                    ui.label(t!("profiles.password"));
+                    ui.add(egui::TextEdit::singleline(&mut p.password).password(true).desired_width(field));
+                    ui.end_row();
+                    ui.label(t!("profiles.client_id"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut p.client_id)
+                            .hint_text(t!("profiles.client_id_hint"))
+                            .desired_width(field),
                     );
-                    // Apply when the drag ends, so the slider does not move under the mouse.
-                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                        ui.ctx().set_zoom_factor(self.config.ui_scale);
-                    }
-                    if ui.small_button("100 %").clicked() {
-                        self.config.ui_scale = 1.0;
-                        ui.ctx().set_zoom_factor(1.0);
-                    }
-                    ui.label(RichText::new(t!("profiles.scale_hint")).small().weak());
+                    ui.end_row();
+                    ui.label(t!("profiles.filter"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut p.topics)
+                            .hint_text(t!("profiles.filter_hint"))
+                            .desired_width(field),
+                    );
+                    ui.end_row();
+                    ui.label(t!("profiles.sub_qos"));
+                    egui::ComboBox::from_id_salt("sub_qos").width(field).selected_text(p.qos.to_string()).show_ui(
+                        ui,
+                        |ui| {
+                            ui.selectable_value(&mut p.qos, 0, t!("profiles.qos0"));
+                            ui.selectable_value(&mut p.qos, 1, t!("profiles.qos1"));
+                            ui.selectable_value(&mut p.qos, 2, t!("profiles.qos2"));
+                        },
+                    );
+                    ui.end_row();
                 });
-                ui.end_row();
-                ui.label(t!("profiles.font"));
-                ui.horizontal(|ui| {
-                    let before = self.config.font;
-                    ui.radio_value(&mut self.config.font, UiFont::Sans, t!("profiles.font_sans"));
-                    ui.radio_value(&mut self.config.font, UiFont::Mono, t!("profiles.font_mono"));
-                    if self.config.font != before {
-                        apply_font(ui.ctx(), self.config.font);
-                    }
+                egui::CollapsingHeader::new(t!("profiles.tls_section")).id_salt("tls_section").show(ui, |ui| {
+                    egui::Grid::new("tls_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                        for (label, value, hint) in [
+                            (t!("profiles.ca_file"), &mut p.ca_file, t!("profiles.ca_file_hint")),
+                            (t!("profiles.cert_file"), &mut p.cert_file, t!("profiles.pem_hint")),
+                            (t!("profiles.key_file"), &mut p.key_file, t!("profiles.pem_hint")),
+                        ] {
+                            ui.label(label);
+                            ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(field));
+                            ui.end_row();
+                        }
+                        ui.label("");
+                        let warn = ui.visuals().warn_fg_color;
+                        ui.checkbox(&mut p.tls_insecure, RichText::new(t!("profiles.insecure")).color(warn))
+                            .on_hover_text(t!("profiles.insecure_hint"));
+                        ui.end_row();
+                    });
                 });
-                ui.end_row();
-                ui.label(t!("profiles.language"));
-                let current = if self.config.language == "auto" {
-                    t!("profiles.language_auto").to_owned()
-                } else {
-                    self.config.language.clone()
-                };
-                egui::ComboBox::from_id_salt("language")
-                    .selected_text(current)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.config.language, "auto".to_owned(), t!("profiles.language_auto"));
-                        for code in mqtt_manager::i18n::available() {
-                            ui.selectable_value(&mut self.config.language, code.to_owned(), code);
-                        }
-                    })
-                    .response
-                    .on_hover_text(t!("profiles.language_hint"));
-                ui.end_row();
-                ui.label(t!("update.setting"));
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.config.check_updates, t!("update.on_start"))
-                        .on_hover_text(t!("update.privacy"));
-                    let state = self.update.lock().expect("update state").clone();
-                    let checking = state == UpdateState::Checking;
-                    if ui.add_enabled(!checking, egui::Button::new(t!("update.check_now")).small()).clicked() {
-                        self.check_updates(ui.ctx());
-                    }
-                    match state {
-                        UpdateState::Idle => {}
-                        UpdateState::Checking => {
-                            ui.spinner();
-                        }
-                        UpdateState::UpToDate => {
-                            ui.label(
-                                RichText::new(t!("update.up_to_date", version = env!("CARGO_PKG_VERSION"))).weak(),
+                egui::CollapsingHeader::new(t!("profiles.connection_section")).id_salt("conn_section").show(ui, |ui| {
+                    egui::Grid::new("conn_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                        ui.label(t!("profiles.websocket"));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut p.websocket, "");
+                            ui.add_enabled(
+                                p.websocket,
+                                egui::TextEdit::singleline(&mut p.ws_path).desired_width(120.0),
                             );
+                        });
+                        ui.end_row();
+                        ui.label(t!("profiles.keep_alive"));
+                        ui.add(egui::DragValue::new(&mut p.keep_alive).range(5..=3600).suffix(" s"));
+                        ui.end_row();
+                        ui.label(t!("profiles.session"));
+                        ui.checkbox(&mut p.clean_session, t!("profiles.clean_session"))
+                            .on_hover_text(t!("profiles.clean_session_hint"));
+                        ui.end_row();
+                        if p.protocol == Protocol::V5 {
+                            ui.label(t!("profiles.session_expiry"));
+                            ui.add(egui::DragValue::new(&mut p.session_expiry).suffix(" s"));
+                            ui.end_row();
                         }
-                        UpdateState::Available(r) => {
-                            ui.hyperlink_to(t!("update.available", version = r.version), &r.url);
-                        }
-                        UpdateState::Failed(e) => {
-                            let color = ui.visuals().error_fg_color;
-                            ui.label(RichText::new(t!("update.failed")).color(color)).on_hover_text(e);
-                        }
-                    }
+                    });
                 });
-                ui.end_row();
-                ui.label(t!("profiles.history"));
-                ui.add(
-                    egui::DragValue::new(&mut self.config.history_limit).speed(10).suffix(t!("profiles.history_unit")),
-                );
-                ui.end_row();
-                ui.label(t!("profiles.memory"));
-                ui.add(egui::DragValue::new(&mut self.config.memory_mb).speed(8).suffix(" MiB"));
-                ui.end_row();
+                egui::CollapsingHeader::new(t!("profiles.will_section")).id_salt("will_section").show(ui, |ui| {
+                    egui::Grid::new("will_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                        ui.label(t!("profiles.will_topic"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut p.will_topic)
+                                .hint_text(t!("profiles.will_hint"))
+                                .desired_width(field),
+                        );
+                        ui.end_row();
+                        ui.label(t!("profiles.will_payload"));
+                        ui.add(egui::TextEdit::singleline(&mut p.will_payload).desired_width(field));
+                        ui.end_row();
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("will_qos")
+                                .selected_text(format!("QoS {}", p.will_qos))
+                                .show_ui(ui, |ui| {
+                                    for q in 0..=2u8 {
+                                        ui.selectable_value(&mut p.will_qos, q, format!("QoS {q}"));
+                                    }
+                                });
+                            ui.checkbox(&mut p.will_retain, t!("publish.retain"));
+                        });
+                        ui.end_row();
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(t!("profiles.mock_hint")).small().weak());
+                if let Some(path) = mqtt_manager::config::path() {
+                    let path = path.display().to_string();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t!("profiles.config_file")).small().weak());
+                        ui.add(egui::Label::new(RichText::new(&path).monospace().small()).selectable(true));
+                        if ui.small_button(t!("action.copy")).clicked() {
+                            ui.output_mut(|o| o.copied_text = path.clone());
+                        }
+                    });
+                }
+                ui.label(RichText::new(t!("profiles.password_hint")).small().weak());
+                ui.separator();
+                ui.label(RichText::new(t!("profiles.general")).strong());
+                egui::Grid::new("limits").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label(t!("profiles.theme"));
+                    ui.horizontal(|ui| {
+                        let before = self.config.theme;
+                        ui.radio_value(&mut self.config.theme, Theme::System, t!("profiles.theme_system"));
+                        ui.radio_value(&mut self.config.theme, Theme::Light, t!("profiles.theme_light"));
+                        ui.radio_value(&mut self.config.theme, Theme::Dark, t!("profiles.theme_dark"));
+                        if self.config.theme != before {
+                            apply_theme(ui.ctx(), self.config.theme);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(t!("profiles.scale"));
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::Slider::new(&mut self.config.ui_scale, 0.5..=3.0)
+                                .step_by(0.05)
+                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                        );
+                        // Apply when the drag ends, so the slider does not move under the mouse.
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            ui.ctx().set_zoom_factor(self.config.ui_scale);
+                        }
+                        if ui.small_button("100 %").clicked() {
+                            self.config.ui_scale = 1.0;
+                            ui.ctx().set_zoom_factor(1.0);
+                        }
+                        ui.label(RichText::new(t!("profiles.scale_hint")).small().weak());
+                    });
+                    ui.end_row();
+                    ui.label(t!("profiles.font"));
+                    ui.horizontal(|ui| {
+                        let before = self.config.font;
+                        ui.radio_value(&mut self.config.font, UiFont::Sans, t!("profiles.font_sans"));
+                        ui.radio_value(&mut self.config.font, UiFont::Mono, t!("profiles.font_mono"));
+                        if self.config.font != before {
+                            apply_font(ui.ctx(), self.config.font);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(t!("profiles.language"));
+                    let current = if self.config.language == "auto" {
+                        t!("profiles.language_auto").to_owned()
+                    } else {
+                        self.config.language.clone()
+                    };
+                    egui::ComboBox::from_id_salt("language")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.config.language,
+                                "auto".to_owned(),
+                                t!("profiles.language_auto"),
+                            );
+                            for code in mqtt_manager::i18n::available() {
+                                ui.selectable_value(&mut self.config.language, code.to_owned(), code);
+                            }
+                        })
+                        .response
+                        .on_hover_text(t!("profiles.language_hint"));
+                    ui.end_row();
+                    ui.label(t!("update.setting"));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.config.check_updates, t!("update.on_start"))
+                            .on_hover_text(t!("update.privacy"));
+                        let state = self.update.lock().expect("update state").clone();
+                        let checking = state == UpdateState::Checking;
+                        if ui.add_enabled(!checking, egui::Button::new(t!("update.check_now")).small()).clicked() {
+                            self.check_updates(ui.ctx());
+                        }
+                        match state {
+                            UpdateState::Idle => {}
+                            UpdateState::Checking => {
+                                ui.spinner();
+                            }
+                            UpdateState::UpToDate => {
+                                ui.label(
+                                    RichText::new(t!("update.up_to_date", version = env!("CARGO_PKG_VERSION"))).weak(),
+                                );
+                            }
+                            UpdateState::Available(r) => {
+                                ui.hyperlink_to(t!("update.available", version = r.version), &r.url);
+                            }
+                            UpdateState::Failed(e) => {
+                                let color = ui.visuals().error_fg_color;
+                                ui.label(RichText::new(t!("update.failed")).color(color)).on_hover_text(e);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(t!("profiles.history"));
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.history_limit)
+                            .speed(10)
+                            .suffix(t!("profiles.history_unit")),
+                    );
+                    ui.end_row();
+                    ui.label(t!("profiles.memory"));
+                    ui.add(egui::DragValue::new(&mut self.config.memory_mb).speed(8).suffix(" MiB"));
+                    ui.end_row();
+                });
+                ui.label(RichText::new(t!("profiles.memory_hint")).small().weak());
+                ui.add_space(4.0);
+                if ui.button(t!("action.save")).clicked() {
+                    save = true;
+                }
             });
-            ui.label(RichText::new(t!("profiles.memory_hint")).small().weak());
-            ui.add_space(4.0);
-            if ui.button(t!("action.save")).clicked() {
-                save = true;
-            }
         });
         if save || (self.show_profiles && !open) {
             self.save_config();
