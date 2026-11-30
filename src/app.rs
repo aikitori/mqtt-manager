@@ -12,6 +12,7 @@ use mqtt_manager::mqtt::{Props, RepeatSpec, Status, Wake, Waker};
 use mqtt_manager::payload::{self, View};
 use mqtt_manager::t;
 use mqtt_manager::tree::NodeId;
+use mqtt_manager::update::{self, SharedUpdate, UpdateState};
 
 /// How long a node stays highlighted after a new message.
 const FLASH: Duration = Duration::from_millis(1200);
@@ -163,6 +164,7 @@ pub struct App {
     show_profiles: bool,
     edit: usize,
     screenshot: Option<Screenshot>,
+    update: SharedUpdate,
 }
 
 impl App {
@@ -177,6 +179,8 @@ impl App {
         mqtt_manager::i18n::init(&config.language);
         apply_font(&cc.egui_ctx, config.font);
         apply_theme(&cc.egui_ctx, config.theme);
+        config.sanitize();
+        cc.egui_ctx.set_zoom_factor(config.ui_scale);
         let screenshot = std::env::var("MQTT_MANAGER_SCREENSHOT").ok().map(|path| Screenshot {
             path,
             select: std::env::var("MQTT_MANAGER_SELECT").ok(),
@@ -213,7 +217,16 @@ impl App {
             show_profiles: false,
             edit: 0,
             screenshot,
+            update: SharedUpdate::default(),
         };
+        if app.config.check_updates && update::allowed_by_env() {
+            app.check_updates(&cc.egui_ctx);
+        }
+        // Screenshots: MQTT_MANAGER_UPDATE_DEMO=0.9.0 shows the hint without a request.
+        if let (Some(_), Ok(v)) = (&app.screenshot, std::env::var("MQTT_MANAGER_UPDATE_DEMO")) {
+            let url = format!("https://github.com/aikitori/mqtt-manager/releases/tag/v{v}");
+            *app.update.lock().expect("update state") = UpdateState::Available(update::Release { version: v, url });
+        }
         // `app.tab` is the active tab; its twin in `tabs[active]` serves as the
         // idle placeholder until the next switch.
         if app.screenshot.is_some() {
@@ -224,6 +237,11 @@ impl App {
             app.switch_tab(0);
         }
         app
+    }
+
+    fn check_updates(&self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        update::check_in_background(self.update.clone(), move || ctx.request_repaint());
     }
 
     fn switch_tab(&mut self, i: usize) {
@@ -328,6 +346,13 @@ impl App {
             }
             if ui.add(egui::Button::new("+").frame(false)).on_hover_text(t!("tabs.new")).clicked() {
                 self.new_tab();
+            }
+            let state = self.update.lock().expect("update state").clone();
+            if let UpdateState::Available(release) = state {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = RichText::new(t!("update.available", version = release.version)).color(FRESH).strong();
+                    ui.hyperlink_to(text, &release.url).on_hover_text(&release.url);
+                });
             }
         });
         if let Some(i) = switch {
@@ -1007,7 +1032,9 @@ impl App {
 
         // Diff, chart and payload share one scroll area of at most 60 % of the
         // height, so the history below always keeps its space (small windows).
-        let upper = ui.available_height() * 0.6;
+        // History keeps at least five rows, also at large UI scale.
+        let room = ui.available_height();
+        let upper = (room - ui.spacing().interact_size.y * 7.0).min(room * 0.6).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt(("details", self.tab.uid))
             .max_height(upper)
@@ -1079,17 +1106,9 @@ impl App {
             });
 
         ui.separator();
-        ui.label(
-            RichText::new(format!(
-                "{:>8}  {:<12}  {:>9}  Q R  {:>7}  Payload",
-                "seq",
-                t!("history.time"),
-                "Δ",
-                t!("history.bytes")
-            ))
-            .monospace()
-            .weak(),
-        );
+        let header =
+            format!("{:>8}  {:<12}  {:>9}  Q R  {:>7}  Payload", "seq", t!("history.time"), "Δ", t!("history.bytes"));
+        ui.add(egui::Label::new(RichText::new(header).monospace().weak()).truncate());
         let n = node.history.len();
         let row_h = ui.spacing().interact_size.y;
         let mut clicked = None;
@@ -1533,6 +1552,24 @@ impl App {
                     }
                 });
                 ui.end_row();
+                ui.label(t!("profiles.scale"));
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::Slider::new(&mut self.config.ui_scale, 0.5..=3.0)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                    );
+                    // Apply when the drag ends, so the slider does not move under the mouse.
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                        ui.ctx().set_zoom_factor(self.config.ui_scale);
+                    }
+                    if ui.small_button("100 %").clicked() {
+                        self.config.ui_scale = 1.0;
+                        ui.ctx().set_zoom_factor(1.0);
+                    }
+                    ui.label(RichText::new(t!("profiles.scale_hint")).small().weak());
+                });
+                ui.end_row();
                 ui.label(t!("profiles.font"));
                 ui.horizontal(|ui| {
                     let before = self.config.font;
@@ -1559,6 +1596,35 @@ impl App {
                     })
                     .response
                     .on_hover_text(t!("profiles.language_hint"));
+                ui.end_row();
+                ui.label(t!("update.setting"));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.config.check_updates, t!("update.on_start"))
+                        .on_hover_text(t!("update.privacy"));
+                    let state = self.update.lock().expect("update state").clone();
+                    let checking = state == UpdateState::Checking;
+                    if ui.add_enabled(!checking, egui::Button::new(t!("update.check_now")).small()).clicked() {
+                        self.check_updates(ui.ctx());
+                    }
+                    match state {
+                        UpdateState::Idle => {}
+                        UpdateState::Checking => {
+                            ui.spinner();
+                        }
+                        UpdateState::UpToDate => {
+                            ui.label(
+                                RichText::new(t!("update.up_to_date", version = env!("CARGO_PKG_VERSION"))).weak(),
+                            );
+                        }
+                        UpdateState::Available(r) => {
+                            ui.hyperlink_to(t!("update.available", version = r.version), &r.url);
+                        }
+                        UpdateState::Failed(e) => {
+                            let color = ui.visuals().error_fg_color;
+                            ui.label(RichText::new(t!("update.failed")).color(color)).on_hover_text(e);
+                        }
+                    }
+                });
                 ui.end_row();
                 ui.label(t!("profiles.history"));
                 ui.add(
@@ -1654,6 +1720,12 @@ fn paint_chevron(ui: &Ui, resp: &egui::Response, openness: f32) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let start = Instant::now();
+        // Ctrl +/- zooms too; keep the setting in step so it is saved.
+        let zoom = ctx.zoom_factor();
+        if (zoom - self.config.ui_scale).abs() > 0.001 && !self.show_profiles {
+            self.config.ui_scale = zoom;
+            self.save_config();
+        }
         // Background tabs keep receiving; their memory is bounded the same way.
         self.tab.mon.ingest();
         if std::mem::take(&mut self.tab.mon.filters_reverted) {

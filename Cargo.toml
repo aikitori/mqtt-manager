@@ -28,6 +28,7 @@ sys-locale = "0.3"
 rmpv = "1"
 ciborium = "0.2"
 egui_plot = { version = "0.29", optional = true }
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [features]
 default = ["gui", "tui"]

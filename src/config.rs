@@ -209,12 +209,16 @@ pub struct Config {
     pub language: String,
     /// GUI font family.
     pub font: UiFont,
+    /// GUI scale (text and controls), 1.0 = 100 %.
+    pub ui_scale: f32,
     pub theme: Theme,
     /// Profile names of the open tabs, restored on start.
     pub tabs: Vec<String>,
     pub active_tab: usize,
     /// Saved messages for the publish form, shared by all profiles.
     pub templates: Vec<Template>,
+    /// Ask GitHub for a newer release on start (one HTTPS request).
+    pub check_updates: bool,
     pub profiles: Vec<Profile>,
 }
 
@@ -226,10 +230,12 @@ impl Default for Config {
             memory_mb: 512,
             language: "auto".into(),
             font: UiFont::Sans,
+            ui_scale: 1.0,
             theme: Theme::System,
             tabs: Vec::new(),
             active_tab: 0,
             templates: Vec::new(),
+            check_updates: true,
             profiles: vec![Profile::mock(), Profile::stress(), Profile::default()],
         }
     }
@@ -262,6 +268,7 @@ impl Config {
         self.selected = self.selected.min(self.profiles.len() - 1);
         self.history_limit = self.history_limit.clamp(1, 100_000);
         self.memory_mb = self.memory_mb.clamp(16, 64 * 1024);
+        self.ui_scale = if self.ui_scale.is_finite() { self.ui_scale.clamp(0.5, 3.0) } else { 1.0 };
         for p in &mut self.profiles {
             p.qos = p.qos.min(2);
             p.will_qos = p.will_qos.min(2);

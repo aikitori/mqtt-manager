@@ -37,6 +37,15 @@ save = "Save"
 new = "New"
 delete = "Delete"
 
+[update]
+available = "Update {version} available"
+setting = "Updates"
+on_start = "Check on start"
+privacy = "Asks the GitHub API for the latest release (one HTTPS request; GitHub sees your IP address). Nothing is downloaded."
+check_now = "Check now"
+up_to_date = "{version} is the latest version"
+failed = "Check failed"
+
 [tabs]
 new = "New tab (Ctrl+T)"
 close = "Close tab (Ctrl+W)"
@@ -222,6 +231,8 @@ history = "History per topic"
 history_unit = " messages"
 memory = "Memory per connection"
 memory_hint = "When memory is full, the oldest messages across all topics are dropped; the last value of each topic is kept."
+scale = "Scale"
+scale_hint = "also Ctrl + / Ctrl − / Ctrl 0"
 font = "Font"
 font_sans = "Sans"
 font_mono = "Monospace"
@@ -294,6 +305,7 @@ Options:
   -V, --mqtt 3|5       protocol version: 3 = MQTT 3.1.1, 5 = MQTT 5 (default from profile)
       --tls            TLS with system certificates
   -l, --lang CODE      UI language, e.g. en (default: config, then system)
+      --no-update-check  do not ask GitHub for a newer release
   -h, --help           show this help
 
 Without options the tabs last open in the GUI (or the last profile) are connected. Press ? for key bindings."""

@@ -9,6 +9,7 @@ use mqtt_manager::monitor::{fmt, Monitor};
 use mqtt_manager::mqtt::{Props, RepeatSpec, Status};
 use mqtt_manager::payload::{self, View};
 use mqtt_manager::tree::NodeId;
+use mqtt_manager::update::{self, SharedUpdate, UpdateState};
 use mqtt_manager::{i18n, t};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -161,6 +162,7 @@ struct Tui {
     tab: Tab,
     tabs: Vec<Tab>,
     active: usize,
+    update: SharedUpdate,
     focus: Focus,
     mode: Mode,
     confirm: Vec<String>,
@@ -195,6 +197,7 @@ fn parse_args(config: &mut Config) -> Result<Vec<Profile>, String> {
             "-l" | "--lang" => {
                 value()?;
             }
+            "--no-update-check" => config.check_updates = false,
             "-p" | "--profile" => profile_names.push(value()?),
             "-H" | "--host" => host = Some(value()?),
             "-P" | "--port" => port = Some(value()?.parse::<u16>().map_err(|e| format!("--port: {e}"))?),
@@ -285,6 +288,7 @@ impl Tui {
             tab,
             tabs,
             active: 0,
+            update: SharedUpdate::default(),
             focus: Focus::Tree,
             mode: Mode::Normal,
             form: PublishForm { repeat_ms: "1000".into(), repeat_count: "10".into(), ..PublishForm::default() },
@@ -971,6 +975,10 @@ impl Tui {
             spans.push(Span::raw(" "));
         }
         spans.push(Span::styled(t!("tui.tabs_hint"), Style::new().fg(Color::DarkGray)));
+        if let UpdateState::Available(r) = &*self.update.lock().expect("update state") {
+            let text = format!("   {}: {}", t!("update.available", version = r.version), r.url);
+            spans.push(Span::styled(text, Style::new().fg(Color::Green).bold()));
+        }
         f.render_widget(Line::from(spans), area);
     }
 
@@ -1423,7 +1431,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let check = config.check_updates && update::allowed_by_env();
     let mut app = Tui::new(config, profiles);
+    if check {
+        // No wake-up needed: the TUI redraws at least twice a second.
+        update::check_in_background(app.update.clone(), || {});
+    }
     // Connect every tab, then come back to the first.
     for i in 0..app.tabs.len() {
         app.switch_tab(i);

@@ -11,3 +11,4 @@ pub mod mqtt;
 pub mod payload;
 pub mod tls;
 pub mod tree;
+pub mod update;

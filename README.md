@@ -50,7 +50,9 @@ inspect the history of every topic and publish messages, over MQTT 3.1.1 or MQTT
 **Built for developers**
 - Runtime numbers: msg/s, messages in the last 1 / 5 / 15 minutes, memory, dropped messages, frame and
   ingest time
-- Light, dark or system theme; sans or monospace font; English UI, more languages as TOML files
+- Light, dark or system theme; adjustable UI scale (also Ctrl + / Ctrl −); sans or monospace font;
+  English UI, more languages as TOML files
+- Optional update check on start: a hint with a link to the new release, nothing is downloaded
 
 | Terminal UI | Sparkplug B | Profiles |
 |---|---|---|
@@ -127,6 +129,8 @@ memory_mb = 512        # memory for stored messages, per connection
 language = "auto"      # or a code from locales/, e.g. "en"
 font = "sans"          # GUI font: "sans" or "mono"
 theme = "system"       # "system", "light" or "dark"
+ui_scale = 1.0         # GUI scale, 0.5 to 3.0
+check_updates = true   # ask the GitHub API for a newer release on start (TUI: --no-update-check)
 
 [[profiles]]
 name = "Home broker"
