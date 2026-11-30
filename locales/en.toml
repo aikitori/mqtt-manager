@@ -112,6 +112,10 @@ open = "Chart …"
 fit = "Fit"
 fit_hint = "Zoom to fit all values (also a double-click in the chart)"
 hint = "Opens the chart in its own window. Clicking a key in the payload charts that field, Ctrl+click adds it."
+dock = "Dock right"
+undock = "Float"
+close = "Close"
+none = "No numeric values in the selected topic."
 
 [tree]
 title = "topics ({n})"

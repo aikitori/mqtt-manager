@@ -955,6 +955,123 @@ impl App {
         }
     }
 
+    /// The selected topic's chartable fields, or None. A top-level JSON array charts the values
+    /// inside the shown message, anything else numeric values over the stored history.
+    fn chart_source(&mut self) -> Option<(NodeId, Vec<String>)> {
+        let id = self.tab.selected?;
+        let node = self.tab.mon.tree.node(id);
+        let newest = node.last()?;
+        let msg = self.tab.history_sel.and_then(|s| node.entry(s)).unwrap_or(newest);
+        if self.tab.rows_chart.as_ref().map(|r| r.0) != Some(msg.seq) {
+            self.tab.rows_chart = Some((msg.seq, mqtt_manager::analysis::rows(&msg.payload)));
+        }
+        let fields: Vec<String> = match self.tab.rows_chart.as_ref().and_then(|r| r.1.as_ref()) {
+            Some(rows) => rows.series.iter().map(|s| s.0.clone()).collect(),
+            None if node.history.len() > 1 => mqtt_manager::analysis::numeric_fields(&newest.payload),
+            None => Vec::new(),
+        };
+        (!fields.is_empty()).then_some((id, fields))
+    }
+
+    /// Toolbar and plot of the chart, in its window or docked on the right.
+    fn chart_contents(&mut self, ui: &mut Ui, id: NodeId, fields: &[String]) {
+        let newest_seq = self.tab.mon.tree.node(id).last().map_or(0, |e| e.seq);
+        let in_msg = self.tab.rows_chart.as_ref().and_then(|r| r.1.as_ref());
+        let mut chosen: Vec<String> = self.tab.chart_fields.iter().filter(|f| fields.contains(f)).cloned().collect();
+        if chosen.is_empty() {
+            chosen.push(fields[0].clone());
+        }
+        let mut fit = false;
+        let mut dock_changed = false;
+        ui.horizontal(|ui| {
+            if fields.len() > 1 || !fields[0].is_empty() {
+                egui::ComboBox::from_id_salt("chart_fields").selected_text(chosen.join(", ")).width(260.0).show_ui(
+                    ui,
+                    |ui| {
+                        for f in fields {
+                            let mut on = chosen.contains(f);
+                            if ui.checkbox(&mut on, f.as_str()).changed() {
+                                if on {
+                                    chosen.push(f.clone());
+                                } else if chosen.len() > 1 {
+                                    chosen.retain(|c| c != f);
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+            fit = ui.small_button(t!("chart.fit")).on_hover_text(t!("chart.fit_hint")).clicked();
+            let dock = if self.config.chart_docked { t!("chart.undock") } else { t!("chart.dock") };
+            if ui.small_button(dock).clicked() {
+                self.config.chart_docked = !self.config.chart_docked;
+                dock_changed = true;
+            }
+            if self.config.chart_docked && ui.small_button(t!("chart.close")).clicked() {
+                self.tab.chart_window = false;
+            }
+        });
+        self.tab.chart_fields = chosen.clone();
+        // Another topic or other fields: zoom to fit instead of keeping the old view.
+        let shown = Some((id, chosen.clone()));
+        fit |= self.tab.chart_shown != shown;
+        self.tab.chart_shown = shown;
+
+        // (name, points) per chosen field; x is Unix seconds unless the rows have no times.
+        let (series, time) = match in_msg {
+            Some(rows) => {
+                let series =
+                    chosen.iter().filter_map(|f| rows.series.iter().find(|s| s.0 == *f).cloned()).collect::<Vec<_>>();
+                (series, rows.time)
+            }
+            None => {
+                let cached = self.tab.chart.as_ref().map(|c| (c.0, c.1, &c.2));
+                if cached != Some((id, newest_seq, &chosen)) {
+                    let series = chosen.iter().map(|f| (f.clone(), self.tab.mon.series(id, f))).collect();
+                    self.tab.chart = Some((id, newest_seq, chosen.clone(), series));
+                }
+                (self.tab.chart.as_ref().map(|c| c.3.clone()).unwrap_or_default(), true)
+            }
+        };
+
+        // Fills the window, so resizing the window resizes the chart.
+        let mut plot = egui_plot::Plot::new(("chart", self.tab.uid)).allow_scroll(false);
+        if fit {
+            plot = plot.reset();
+        }
+        if series.len() > 1 {
+            plot = plot.legend(egui_plot::Legend::default());
+        }
+        // A flat series (all values equal) has no height; egui_plot would then take the
+        // x range (seconds, i.e. huge) as y range. Give it a sensible margin instead.
+        let ys = series.iter().flat_map(|(_, p)| p.iter().map(|p| p[1]));
+        let (lo, hi) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
+        if lo.is_finite() && hi - lo < 1e-9 {
+            let pad = (lo.abs() * 0.1).max(1.0);
+            plot = plot.include_y(lo - pad).include_y(hi + pad);
+        }
+        if time {
+            // One line: egui_plot draws the label above the pointer, a second line is cut off at the top.
+            plot = plot.x_axis_formatter(|mark, range| time_label(mark.value, range)).label_formatter(|name, p| {
+                let y = (p.y * 1000.0).round() / 1000.0;
+                let at = fmt::time((p.x * 1000.0) as i64, "%d.%m. %H:%M");
+                if name.is_empty() {
+                    format!("{y} · {at}")
+                } else {
+                    format!("{name}: {y} · {at}")
+                }
+            });
+        }
+        plot.show(ui, |plot| {
+            for (name, points) in series {
+                plot.line(egui_plot::Line::new(egui_plot::PlotPoints::from(points)).name(name));
+            }
+        });
+        if dock_changed {
+            self.save_config();
+        }
+    }
+
     fn details_panel(&mut self, ui: &mut Ui) {
         let Some(id) = self.tab.selected else {
             ui.centered_and_justified(|ui| ui.label(RichText::new(t!("details.select")).weak()));
@@ -971,6 +1088,7 @@ impl App {
             }
         });
         self.topic_actions(ui, id, &path);
+        let fields = self.chart_source().map(|c| c.1).unwrap_or_default();
 
         let node = self.tab.mon.tree.node(id);
         let Some(newest) = node.last() else {
@@ -1074,117 +1192,11 @@ impl App {
                     }
                 }
 
-                // A top-level JSON array charts the values inside this message,
-                // anything else numeric values over the stored history.
-                if self.tab.rows_chart.as_ref().map(|r| r.0) != Some(msg.seq) {
-                    self.tab.rows_chart = Some((msg.seq, mqtt_manager::analysis::rows(&msg.payload)));
-                }
-                let in_msg = self.tab.rows_chart.as_ref().and_then(|r| r.1.as_ref());
-                let fields: Vec<String> = match in_msg {
-                    Some(rows) => rows.series.iter().map(|s| s.0.clone()).collect(),
-                    None if node.history.len() > 1 => mqtt_manager::analysis::numeric_fields(&newest.payload),
-                    None => Vec::new(),
-                };
                 if !fields.is_empty() {
                     let button = ui.small_button(t!("chart.open")).on_hover_text(t!("chart.hint"));
                     if button.clicked() {
                         self.tab.chart_window = !self.tab.chart_window;
                     }
-                    // Own window: movable and resizable, the details keep their room for the payload.
-                    egui::Window::new(format!("{} · {path}", t!("chart.title")))
-                        .id(egui::Id::new(("chart_window", self.tab.uid)))
-                        .open(&mut self.tab.chart_window)
-                        .default_size([640.0, 320.0])
-                        .show(ui.ctx(), |ui| {
-                            let mut chosen: Vec<String> =
-                                self.tab.chart_fields.iter().filter(|f| fields.contains(f)).cloned().collect();
-                            if chosen.is_empty() {
-                                chosen.push(fields[0].clone());
-                            }
-                            let mut fit = false;
-                            ui.horizontal(|ui| {
-                                if fields.len() > 1 || !fields[0].is_empty() {
-                                    egui::ComboBox::from_id_salt("chart_fields")
-                                        .selected_text(chosen.join(", "))
-                                        .width(260.0)
-                                        .show_ui(ui, |ui| {
-                                            for f in &fields {
-                                                let mut on = chosen.contains(f);
-                                                if ui.checkbox(&mut on, f.as_str()).changed() {
-                                                    if on {
-                                                        chosen.push(f.clone());
-                                                    } else if chosen.len() > 1 {
-                                                        chosen.retain(|c| c != f);
-                                                    }
-                                                }
-                                            }
-                                        });
-                                }
-                                fit = ui.small_button(t!("chart.fit")).on_hover_text(t!("chart.fit_hint")).clicked();
-                            });
-                            self.tab.chart_fields = chosen.clone();
-                            // Another topic or other fields: zoom to fit instead of keeping the old view.
-                            let shown = Some((id, chosen.clone()));
-                            fit |= self.tab.chart_shown != shown;
-                            self.tab.chart_shown = shown;
-
-                            // (name, points) per chosen field; x is Unix seconds unless the rows have no times.
-                            let (series, time) = match in_msg {
-                                Some(rows) => {
-                                    let series = chosen
-                                        .iter()
-                                        .filter_map(|f| rows.series.iter().find(|s| s.0 == *f).cloned())
-                                        .collect::<Vec<_>>();
-                                    (series, rows.time)
-                                }
-                                None => {
-                                    let cached = self.tab.chart.as_ref().map(|c| (c.0, c.1, &c.2));
-                                    if cached != Some((id, newest.seq, &chosen)) {
-                                        let series =
-                                            chosen.iter().map(|f| (f.clone(), self.tab.mon.series(id, f))).collect();
-                                        self.tab.chart = Some((id, newest.seq, chosen.clone(), series));
-                                    }
-                                    (self.tab.chart.as_ref().map(|c| c.3.clone()).unwrap_or_default(), true)
-                                }
-                            };
-
-                            // Fills the window, so resizing the window resizes the chart.
-                            let mut plot = egui_plot::Plot::new(("chart", self.tab.uid)).allow_scroll(false);
-                            if fit {
-                                plot = plot.reset();
-                            }
-                            if series.len() > 1 {
-                                plot = plot.legend(egui_plot::Legend::default());
-                            }
-                            // A flat series (all values equal) has no height; egui_plot would then take the
-                            // x range (seconds, i.e. huge) as y range. Give it a sensible margin instead.
-                            let ys = series.iter().flat_map(|(_, p)| p.iter().map(|p| p[1]));
-                            let (lo, hi) =
-                                ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
-                            if lo.is_finite() && hi - lo < 1e-9 {
-                                let pad = (lo.abs() * 0.1).max(1.0);
-                                plot = plot.include_y(lo - pad).include_y(hi + pad);
-                            }
-                            if time {
-                                // One line: egui_plot draws the label above the pointer, a second line is cut off at the top.
-                                plot = plot
-                                    .x_axis_formatter(|mark, range| time_label(mark.value, range))
-                                    .label_formatter(|name, p| {
-                                        let y = (p.y * 1000.0).round() / 1000.0;
-                                        let at = fmt::time((p.x * 1000.0) as i64, "%d.%m. %H:%M");
-                                        if name.is_empty() {
-                                            format!("{y} · {at}")
-                                        } else {
-                                            format!("{name}: {y} · {at}")
-                                        }
-                                    });
-                            }
-                            plot.show(ui, |plot| {
-                                for (name, points) in series {
-                                    plot.line(egui_plot::Line::new(egui_plot::PlotPoints::from(points)).name(name));
-                                }
-                            });
-                        });
                 }
 
                 if self.tab.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.tab.view)) {
@@ -1897,10 +1909,38 @@ impl eframe::App for App {
             .default_width(460.0)
             .width_range(220.0..=900.0)
             .show(ctx, |ui| self.tree_panel(ui));
+        let chart = if self.tab.chart_window { self.chart_source() } else { None };
+        if self.tab.chart_window && self.config.chart_docked {
+            egui::SidePanel::right("chart").resizable(true).default_width(520.0).width_range(260.0..=1400.0).show(
+                ctx,
+                |ui| match &chart {
+                    Some((id, fields)) => self.chart_contents(ui, *id, fields),
+                    None => {
+                        ui.label(RichText::new(t!("chart.none")).weak());
+                        if ui.small_button(t!("chart.close")).clicked() {
+                            self.tab.chart_window = false;
+                        }
+                    }
+                },
+            );
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::TopBottomPanel::bottom("send").show_inside(ui, |ui| self.send_panel(ui));
             self.details_panel(ui);
         });
+        // Own window: movable and resizable, the details keep their room for the payload.
+        if let Some((id, fields)) = chart.filter(|_| !self.config.chart_docked) {
+            let path = self.tab.mon.tree.node(id).path.to_string();
+            let mut open = true;
+            egui::Window::new(format!("{} · {path}", t!("chart.title")))
+                .id(egui::Id::new(("chart_window", self.tab.uid)))
+                .open(&mut open)
+                .default_size([640.0, 320.0])
+                .show(ctx, |ui| self.chart_contents(ui, id, &fields));
+            if !open {
+                self.tab.chart_window = false;
+            }
+        }
         if self.show_profiles {
             self.profiles_window(ctx);
         }

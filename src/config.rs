@@ -219,6 +219,8 @@ pub struct Config {
     pub templates: Vec<Template>,
     /// Ask GitHub for a newer release on start (one HTTPS request).
     pub check_updates: bool,
+    /// The chart sits in a panel on the right instead of its own window.
+    pub chart_docked: bool,
     pub profiles: Vec<Profile>,
 }
 
@@ -236,6 +238,7 @@ impl Default for Config {
             active_tab: 0,
             templates: Vec::new(),
             check_updates: true,
+            chart_docked: false,
             profiles: vec![Profile::mock(), Profile::stress(), Profile::default()],
         }
     }
