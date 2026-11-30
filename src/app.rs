@@ -983,11 +983,13 @@ impl App {
         }
         let mut fit = false;
         let mut dock_changed = false;
-        ui.horizontal(|ui| {
+        // Wraps in a narrow docked panel instead of pushing the chart past the window edge.
+        ui.horizontal_wrapped(|ui| {
             if fields.len() > 1 || !fields[0].is_empty() {
-                egui::ComboBox::from_id_salt("chart_fields").selected_text(chosen.join(", ")).width(260.0).show_ui(
-                    ui,
-                    |ui| {
+                egui::ComboBox::from_id_salt("chart_fields")
+                    .selected_text(chosen.join(", "))
+                    .width(ui.available_width().min(260.0))
+                    .show_ui(ui, |ui| {
                         for f in fields {
                             let mut on = chosen.contains(f);
                             if ui.checkbox(&mut on, f.as_str()).changed() {
@@ -998,8 +1000,7 @@ impl App {
                                 }
                             }
                         }
-                    },
-                );
+                    });
             }
             fit = ui.small_button(t!("chart.fit")).on_hover_text(t!("chart.fit_hint")).clicked();
             let dock = if self.config.chart_docked { t!("chart.undock") } else { t!("chart.dock") };
@@ -1904,16 +1905,21 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
+        // Side panels keep their width when the window shrinks; cap them relative to the window
+        // so the details in the middle always keep at least a quarter of it.
+        let window_w = ctx.screen_rect().width();
         egui::SidePanel::left("tree")
             .resizable(true)
             .default_width(460.0)
-            .width_range(220.0..=900.0)
+            .width_range(220.0..=(window_w * 0.4).max(220.0))
             .show(ctx, |ui| self.tree_panel(ui));
         let chart = if self.tab.chart_window { self.chart_source() } else { None };
         if self.tab.chart_window && self.config.chart_docked {
-            egui::SidePanel::right("chart").resizable(true).default_width(520.0).width_range(260.0..=1400.0).show(
-                ctx,
-                |ui| match &chart {
+            egui::SidePanel::right("chart")
+                .resizable(true)
+                .default_width(520.0)
+                .width_range(260.0..=(window_w * 0.35).max(260.0))
+                .show(ctx, |ui| match &chart {
                     Some((id, fields)) => self.chart_contents(ui, *id, fields),
                     None => {
                         ui.label(RichText::new(t!("chart.none")).weak());
@@ -1921,8 +1927,7 @@ impl eframe::App for App {
                             self.tab.chart_window = false;
                         }
                     }
-                },
-            );
+                });
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::TopBottomPanel::bottom("send").show_inside(ui, |ui| self.send_panel(ui));
