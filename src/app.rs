@@ -1374,7 +1374,9 @@ impl App {
     fn profiles_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_profiles;
         let mut save = false;
-        egui::Window::new(t!("profiles.title")).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        // At large UI scale the window is taller than the screen: scroll so the scale slider stays reachable.
+        let window = egui::Window::new(t!("profiles.title")).open(&mut open).resizable(false).collapsible(false);
+        window.scroll(true).show(ctx, |ui| {
             // Which profile is edited, and the actions on profiles, in one row.
             let mut action = None;
             ui.horizontal(|ui| {
