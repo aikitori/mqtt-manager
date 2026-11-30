@@ -199,9 +199,23 @@ impl Profile {
             }
             return format!("mqtt-manager-{:08x}", h as u32);
         }
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        format!("mqtt-manager-{:08x}", nanos ^ std::process::id())
+        format!("mqtt-manager-{:016x}", random_id())
     }
+}
+
+/// Unique per call: a per-process random seed (std's hasher keys), the time
+/// and a counter. Time alone collides: Windows clocks tick in 100 ns steps, and
+/// two tabs connecting at once would kick each other off the broker.
+fn random_id() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static SEED: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    let mut h = SEED.get_or_init(Default::default).build_hasher();
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.write_u32(std::process::id());
+    h.finish()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -313,6 +327,15 @@ mod tests {
         assert_eq!(p.filters(), ["home/#", "zigbee2mqtt/+/state", "tele/#"]);
         p.topics = "  ".into();
         assert_eq!(p.filters(), ["#"]);
+    }
+
+    #[test]
+    fn random_client_ids_do_not_collide() {
+        let p = Profile::default();
+        let ids: std::collections::HashSet<String> = (0..10_000).map(|_| p.effective_client_id()).collect();
+        assert_eq!(ids.len(), 10_000);
+        let fixed = Profile { clean_session: false, ..Profile::default() };
+        assert_eq!(fixed.effective_client_id(), fixed.effective_client_id(), "persistent sessions need a stable id");
     }
 
     #[test]
