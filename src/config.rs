@@ -91,6 +91,8 @@ pub struct Profile {
     pub will_retain: bool,
     /// Pinned topics, shown on top.
     pub pinned: Vec<String>,
+    /// Subscription filters entered while connected, newest first.
+    pub recent_filters: Vec<String>,
 }
 
 impl Default for Profile {
@@ -120,50 +122,27 @@ impl Default for Profile {
             will_qos: 0,
             will_retain: false,
             pinned: Vec::new(),
+            recent_filters: Vec::new(),
         }
     }
 }
 
 impl Profile {
+    /// Remembers subscription filters: they become the profile's filters and
+    /// go to the front of the history (at most 10, no duplicates).
+    pub fn remember_filters(&mut self, filters: &str) {
+        self.topics = filters.to_owned();
+        self.recent_filters.retain(|f| f != filters);
+        self.recent_filters.insert(0, filters.to_owned());
+        self.recent_filters.truncate(10);
+    }
+
     pub fn mock() -> Self {
         Self { name: "Demo (mock)".into(), host: "mock".into(), ..Self::default() }
     }
 
     pub fn stress() -> Self {
         Self { name: "Stress test (mock)".into(), host: "mock-stress".into(), ..Self::default() }
-    }
-
-    /// Public test brokers, usable without an account. Anyone can publish
-    /// there, so the presets subscribe to narrow filters instead of `#`.
-    pub fn public_presets() -> Vec<Profile> {
-        vec![
-            Profile {
-                name: "Eclipse Mosquitto (test)".into(),
-                host: "test.mosquitto.org".into(),
-                port: 8886,
-                tls: true,
-                protocol: Protocol::V5,
-                topics: "$SYS/#".into(),
-                ..Self::default()
-            },
-            Profile {
-                name: "HiveMQ (public)".into(),
-                host: "broker.hivemq.com".into(),
-                port: 8883,
-                tls: true,
-                protocol: Protocol::V5,
-                topics: "test/#".into(),
-                ..Self::default()
-            },
-            Profile {
-                name: "EMQX (public)".into(),
-                host: "broker.emqx.io".into(),
-                port: 1883,
-                protocol: Protocol::V311,
-                topics: "test/#".into(),
-                ..Self::default()
-            },
-        ]
     }
 
     /// Host "mock" or "mock-stress" runs the built-in fake broker instead of a network connection.
@@ -251,13 +230,13 @@ impl Default for Config {
             tabs: Vec::new(),
             active_tab: 0,
             templates: Vec::new(),
-            profiles: [vec![Profile::mock(), Profile::stress(), Profile::default()], Profile::public_presets()]
-                .concat(),
+            profiles: vec![Profile::mock(), Profile::stress(), Profile::default()],
         }
     }
 }
 
-fn path() -> Option<PathBuf> {
+/// Where the configuration lives (platform config directory).
+pub fn path() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "mqtt-manager").map(|d| d.config_dir().join("config.toml"))
 }
 
@@ -265,16 +244,6 @@ impl Config {
     /// Profile index for a name, if it exists.
     pub fn profile_index(&self, name: &str) -> Option<usize> {
         self.profiles.iter().position(|p| p.name == name)
-    }
-
-    /// Adds the public test broker presets that are not there yet (by host).
-    /// Returns how many were added.
-    pub fn add_public_presets(&mut self) -> usize {
-        let missing: Vec<Profile> =
-            Profile::public_presets().into_iter().filter(|p| !self.profiles.iter().any(|q| q.host == p.host)).collect();
-        let n = missing.len();
-        self.profiles.extend(missing);
-        n
     }
 
     pub fn load() -> Self {
@@ -339,11 +308,18 @@ mod tests {
     }
 
     #[test]
-    fn presets_are_added_once() {
-        let mut c = Config { profiles: vec![Profile::mock()], ..Config::default() };
-        assert_eq!(c.add_public_presets(), 3);
-        assert_eq!(c.add_public_presets(), 0);
-        assert_eq!(c.profile_index("HiveMQ (public)"), Some(2));
+    fn filter_history() {
+        let mut p = Profile::default();
+        for f in ["a/#", "b/#", "a/#"] {
+            p.remember_filters(f);
+        }
+        assert_eq!(p.topics, "a/#");
+        assert_eq!(p.recent_filters, ["a/#", "b/#"]);
+        for i in 0..20 {
+            p.remember_filters(&format!("t{i}/#"));
+        }
+        assert_eq!(p.recent_filters.len(), 10);
+        assert_eq!(p.recent_filters[0], "t19/#");
     }
 
     #[test]

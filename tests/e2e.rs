@@ -325,7 +325,8 @@ fn filters_change_without_reconnect() {
     let mut mon = monitor();
     connected(&mut mon, &profile(Protocol::V5, "e2e/live/a/#"));
     let before = mon.tree.messages;
-    assert!(mon.set_filters("e2e/live/b/#"));
+    assert!(mon.set_filters("e2e/live/a/#/x").is_err(), "invalid filter is rejected");
+    assert!(mon.set_filters("e2e/live/b/#").is_ok());
     assert!(mon.connection.ends_with("filter e2e/live/b/#"), "{}", mon.connection);
     std::thread::sleep(Duration::from_millis(300));
     mon.publish("e2e/live/a/x".into(), b"old".to_vec(), 1, false, None);
@@ -502,4 +503,11 @@ fn tls_missing_ca_file_is_reported() {
     let mut mon = monitor();
     mon.connect(&p);
     wait(&mut mon, "file error", |m| matches!(&m.status, Status::Error(e) if e.contains("CA file")));
+}
+
+#[test]
+fn invalid_profile_filter_is_reported_without_connecting() {
+    let mut mon = monitor();
+    mon.connect(&profile(Protocol::V311, "ok/#, bad+/x"));
+    assert!(matches!(&mon.status, Status::Error(e) if e.contains("bad+")), "{:?}", mon.status);
 }

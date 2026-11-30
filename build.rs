@@ -1,9 +1,18 @@
-//! Embeds every locales/*.toml file, so adding a language needs no code change.
+//! Embeds every locales/*.toml file, so adding a language needs no code change,
+//! and the icon into Windows executables.
 
 use std::fmt::Write;
 use std::path::Path;
 
 fn main() {
+    // Windows: embed the icon so Explorer and the taskbar show it for the .exe.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+        println!("cargo:rerun-if-changed=assets/icon.rc");
+        embed_resource::compile("assets/icon.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("embedding the Windows icon");
+    }
     println!("cargo:rerun-if-changed=locales");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
     let mut files: Vec<_> = std::fs::read_dir(&dir)

@@ -1,3 +1,5 @@
+<img src="assets/icon.svg" width="96" align="right" alt="">
+
 # mqtt-manager
 
 [![build](https://github.com/aikitori/mqtt-manager/actions/workflows/build.yml/badge.svg)](https://github.com/aikitori/mqtt-manager/actions/workflows/build.yml)
@@ -43,11 +45,11 @@ inspect the history of every topic and publish messages, over MQTT 3.1.1 or MQTT
 - TLS with system certificates, an extra CA file, client certificates (mutual TLS) or, for self-signed
   test brokers, an explicit insecure mode
 - Last will, keep-alive, clean or persistent sessions, MQTT 5 session expiry
-- Presets for public test brokers (test.mosquitto.org, broker.hivemq.com, broker.emqx.io)
 - Built-in mock broker: host `mock` for sample data, `mock-stress` for about 20,000 msg/s on 5,000 topics
 
 **Built for developers**
-- Runtime numbers: msg/s, memory, dropped messages, frame and ingest time
+- Runtime numbers: msg/s, messages in the last 1 / 5 / 15 minutes, memory, dropped messages, frame and
+  ingest time
 - Light, dark or system theme; sans or monospace font; English UI, more languages as TOML files
 
 | Terminal UI | Sparkplug B | Profiles |
@@ -90,9 +92,9 @@ cargo install --git https://github.com/aikitori/mqtt-manager --no-default-featur
 ## Usage
 
 ```sh
-mqtt-manager                                   # GUI, profiles under "Profiles …"
+mqtt-manager                                   # GUI: "+ New profile" next to the profile choice
 mqtt-manager-tui -p mock                       # TUI with sample data
-mqtt-manager-tui -p mock -p "HiveMQ (public)"  # two tabs
+mqtt-manager-tui -p mock -p mock-stress        # two tabs
 mqtt-manager-tui -H broker.local -t 'home/#'   # ad-hoc connection
 mqtt-manager-tui -H broker.local --tls -V 5 -u me   # MQTT 5 over TLS, password from MQTT_PASSWORD
 ```
@@ -201,8 +203,6 @@ and exits.
   macOS). A system keyring would need D-Bus on Linux and is left out for now.
 - The TUI publishes MQTT 5 content type and user properties; the GUI also response topic, correlation data
   and expiry.
-- The public test broker presets are untested from the development environment (outbound MQTT is blocked
-  there); anyone can publish on those brokers, so the presets use narrow filters.
 
 ## License
 

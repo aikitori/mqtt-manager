@@ -10,6 +10,47 @@ use tokio::sync::mpsc as tmpsc;
 
 use crate::config::{Profile, Protocol};
 
+/// Messages received per second over the last 15 minutes (ring of one-second
+/// buckets), for the "last 1 / 5 / 15 minutes" figures.
+pub struct Window {
+    buckets: Box<[(u64, u32)]>,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self { buckets: vec![(0, 0); 900].into_boxed_slice() }
+    }
+}
+
+impl Window {
+    pub fn add(&mut self, second: u64) {
+        let slot = &mut self.buckets[(second % 900) as usize];
+        if slot.0 != second {
+            *slot = (second, 0);
+        }
+        slot.1 += 1;
+    }
+
+    /// Messages in the last 60, 300 and 900 seconds before `now` (seconds).
+    pub fn sums(&self, now: u64) -> [u64; 3] {
+        let mut out = [0u64; 3];
+        for &(second, count) in self.buckets.iter() {
+            let age = now.wrapping_sub(second);
+            if count == 0 || age >= 900 {
+                continue;
+            }
+            out[2] += count as u64;
+            if age < 300 {
+                out[1] += count as u64;
+            }
+            if age < 60 {
+                out[0] += count as u64;
+            }
+        }
+        out
+    }
+}
+
 /// Messages waiting for the UI. Beyond this the inbox drops and counts.
 const MAX_PENDING: usize = 500_000;
 
@@ -159,6 +200,10 @@ pub struct Inbox {
     /// Non-fatal problem to show, e.g. a rejected subscription.
     pub notice: Option<String>,
     pub repeat: Option<RepeatStatus>,
+    /// Filters the connection fell back to after a rejected change.
+    pub reverted: Option<Vec<String>>,
+    /// Every received message, also while paused or dropped.
+    pub window: Window,
 }
 
 pub type SharedInbox = Arc<Mutex<Inbox>>;
@@ -206,6 +251,17 @@ impl Sink {
         (self.waker)(Wake::Now);
     }
 
+    pub fn filters_reverted(&self, filters: Vec<String>) {
+        {
+            let mut inbox = self.inbox.lock().expect("inbox");
+            if inbox.generation != self.generation {
+                return;
+            }
+            inbox.reverted = Some(filters);
+        }
+        (self.waker)(Wake::Now);
+    }
+
     pub fn repeat(&self, status: RepeatStatus) {
         {
             let mut inbox = self.inbox.lock().expect("inbox");
@@ -223,11 +279,13 @@ impl Sink {
             if inbox.generation != self.generation {
                 return;
             }
+            let now = now_ms();
+            inbox.window.add((now / 1000) as u64);
             if inbox.messages.len() >= MAX_PENDING {
                 inbox.dropped += 1;
                 return;
             }
-            inbox.messages.push(Incoming { topic, payload, qos, retain, time_ms: now_ms(), props });
+            inbox.messages.push(Incoming { topic, payload, qos, retain, time_ms: now, props });
             inbox.messages.len() == 1
         };
         if wake {
@@ -276,6 +334,8 @@ impl Backend {
         inbox.dropped = 0;
         inbox.notice = None;
         inbox.repeat = None;
+        inbox.window = Window::default();
+        inbox.reverted = None;
         inbox.generation
     }
 
@@ -326,6 +386,47 @@ fn to_qos(q: u8) -> QoS {
         0 => QoS::AtMostOnce,
         1 => QoS::AtLeastOnce,
         _ => QoS::ExactlyOnce,
+    }
+}
+
+/// Subscription filters shared by the command task and the event loop.
+/// `previous` holds the last confirmed filters while a change is unconfirmed:
+/// if the broker drops the connection before acknowledging, they come back.
+#[derive(Default)]
+struct Subs {
+    current: Vec<String>,
+    previous: Option<Vec<String>>,
+}
+
+type SharedSubs = Arc<Mutex<Subs>>;
+
+/// Called on a connection error: undoes an unconfirmed filter change, so the
+/// reconnect does not run into the same rejection again.
+fn revert_unconfirmed(subs: &SharedSubs, sink: &Sink) {
+    let mut s = subs.lock().expect("subs");
+    if let Some(prev) = s.previous.take() {
+        s.current = prev.clone();
+        sink.notice(crate::t!("filters.reverted", filters = prev.join(" ")));
+        sink.filters_reverted(prev);
+    }
+}
+
+/// Short, readable text for common connection errors; others stay as they are.
+pub fn describe_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("closed by peer") || lower.contains("connectionaborted") || lower.contains("connectionreset") {
+        crate::t!("mqtt.err_closed").to_owned()
+    } else if lower.contains("connection refused") || lower.contains("os error 111") || lower.contains("os error 10061")
+    {
+        crate::t!("mqtt.err_refused").to_owned()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        crate::t!("mqtt.err_timeout").to_owned()
+    } else if lower.contains("lookup") || lower.contains("no such host") || lower.contains("name or service") {
+        crate::t!("mqtt.err_dns").to_owned()
+    } else if lower.contains("certificate") || lower.contains("issuer") {
+        crate::t!("mqtt.err_cert", detail = raw)
+    } else {
+        raw.to_owned()
     }
 }
 
@@ -403,7 +504,7 @@ impl Client {
 async fn command_loop(
     client: Client,
     mut commands: tmpsc::UnboundedReceiver<Command>,
-    filters: Arc<Mutex<Vec<String>>>,
+    subs: SharedSubs,
     sub_qos: u8,
     sink: Sink,
 ) {
@@ -422,7 +523,14 @@ async fn command_loop(
                 client.publish(topic, payload, qos, retain, props.as_ref()).await;
             }
             Command::SetFilters(new) => {
-                let old = std::mem::replace(&mut *filters.lock().expect("filters"), new.clone());
+                let old = {
+                    let mut s = subs.lock().expect("subs");
+                    let old = std::mem::replace(&mut s.current, new.clone());
+                    if s.previous.is_none() {
+                        s.previous = Some(old.clone());
+                    }
+                    old
+                };
                 for f in old.iter().filter(|f| !new.contains(f)) {
                     client.unsubscribe(f.clone()).await;
                 }
@@ -517,8 +625,8 @@ async fn run_v3(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
     };
     let (client, mut eventloop) = AsyncClient::new(opts, 256);
     let client = Client::V3(client);
-    let filters = Arc::new(Mutex::new(profile.filters()));
-    tokio::spawn(command_loop(client.clone(), commands, filters.clone(), profile.qos, sink.clone()));
+    let subs: SharedSubs = Arc::new(Mutex::new(Subs { current: profile.filters(), previous: None }));
+    tokio::spawn(command_loop(client.clone(), commands, subs.clone(), profile.qos, sink.clone()));
 
     sink.status(Status::Connecting);
     loop {
@@ -527,10 +635,11 @@ async fn run_v3(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
                 sink.status(Status::Connected);
                 // Renew subscriptions after every (re)connect. Sent from a task so
                 // a full request queue cannot block the event loop or drop them.
-                let (client, filters, qos) = (client.clone(), filters.lock().expect("filters").clone(), profile.qos);
+                let (client, filters, qos) = (client.clone(), subs.lock().expect("subs").current.clone(), profile.qos);
                 tokio::spawn(async move { client.subscribe(&filters, qos).await });
             }
             Ok(rumqttc::Event::Incoming(Packet::SubAck(ack))) => {
+                subs.lock().expect("subs").previous = None;
                 let failed = ack.return_codes.iter().filter(|c| **c == SubscribeReasonCode::Failure).count();
                 if failed > 0 {
                     sink.notice(crate::t!("mqtt.sub_rejected", n = failed));
@@ -551,7 +660,8 @@ async fn run_v3(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
                 return;
             }
             Err(e) => {
-                sink.status(Status::Error(e.to_string()));
+                revert_unconfirmed(&subs, &sink);
+                sink.status(Status::Error(describe_error(&e.to_string())));
                 tokio::time::sleep(RECONNECT_DELAY).await;
                 sink.status(Status::Connecting);
             }
@@ -570,18 +680,19 @@ async fn run_v5(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
     };
     let (client, mut eventloop) = Client5::new(opts, 256);
     let client = Client::V5(client);
-    let filters = Arc::new(Mutex::new(profile.filters()));
-    tokio::spawn(command_loop(client.clone(), commands, filters.clone(), profile.qos, sink.clone()));
+    let subs: SharedSubs = Arc::new(Mutex::new(Subs { current: profile.filters(), previous: None }));
+    tokio::spawn(command_loop(client.clone(), commands, subs.clone(), profile.qos, sink.clone()));
 
     sink.status(Status::Connecting);
     loop {
         match eventloop.poll().await {
             Ok(E5::Incoming(P5::ConnAck(_))) => {
                 sink.status(Status::Connected);
-                let (client, filters, qos) = (client.clone(), filters.lock().expect("filters").clone(), profile.qos);
+                let (client, filters, qos) = (client.clone(), subs.lock().expect("subs").current.clone(), profile.qos);
                 tokio::spawn(async move { client.subscribe(&filters, qos).await });
             }
             Ok(E5::Incoming(P5::SubAck(ack))) => {
+                subs.lock().expect("subs").previous = None;
                 let failed: Vec<String> = ack
                     .return_codes
                     .iter()
@@ -612,7 +723,8 @@ async fn run_v5(profile: Profile, commands: tmpsc::UnboundedReceiver<Command>, s
                 return;
             }
             Err(e) => {
-                sink.status(Status::Error(e.to_string()));
+                revert_unconfirmed(&subs, &sink);
+                sink.status(Status::Error(describe_error(&e.to_string())));
                 tokio::time::sleep(RECONNECT_DELAY).await;
                 sink.status(Status::Connecting);
             }
@@ -628,6 +740,27 @@ fn to_qos5(q: u8) -> rumqttc::v5::mqttbytes::QoS {
         1 => Q::AtLeastOnce,
         _ => Q::ExactlyOnce,
     }
+}
+
+/// Checks a subscription filter against the MQTT rules, so an invalid one
+/// never reaches the broker (which would reject it or drop the connection).
+pub fn validate_filter(filter: &str) -> Result<(), String> {
+    if filter.is_empty() {
+        return Err(crate::t!("filters.empty").to_owned());
+    }
+    if filter.len() > 65_535 || filter.contains('\0') {
+        return Err(crate::t!("filters.invalid_chars", filter = filter));
+    }
+    let levels: Vec<&str> = filter.split('/').collect();
+    for (i, level) in levels.iter().enumerate() {
+        if level.contains('#') && (*level != "#" || i + 1 != levels.len()) {
+            return Err(crate::t!("filters.bad_hash", filter = filter));
+        }
+        if level.contains('+') && *level != "+" {
+            return Err(crate::t!("filters.bad_plus", filter = filter));
+        }
+    }
+    Ok(())
 }
 
 /// MQTT topic filter matching with `+` and `#` wildcards.
@@ -651,7 +784,67 @@ pub fn topic_matches(filter: &str, topic: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand, topic_matches};
+    use super::{expand, topic_matches, Window};
+
+    #[test]
+    fn unconfirmed_filter_change_is_reverted_on_drop() {
+        use super::{revert_unconfirmed, SharedInbox, Sink, Subs};
+        use std::sync::{Arc, Mutex};
+        let inbox = SharedInbox::default();
+        let sink = Sink { generation: 0, inbox: inbox.clone(), waker: Arc::new(|_| {}) };
+        let subs = Arc::new(Mutex::new(Subs { current: vec!["new/#".into()], previous: Some(vec!["old/#".into()]) }));
+        revert_unconfirmed(&subs, &sink);
+        assert_eq!(subs.lock().unwrap().current, ["old/#"]);
+        assert!(subs.lock().unwrap().previous.is_none());
+        let inbox = inbox.lock().unwrap();
+        assert_eq!(inbox.reverted.as_deref(), Some(&["old/#".to_string()][..]));
+        assert!(inbox.notice.as_deref().is_some_and(|n| n.contains("old/#")));
+        drop(inbox);
+        // A confirmed state (no previous) stays as it is.
+        revert_unconfirmed(&subs, &sink);
+        assert_eq!(subs.lock().unwrap().current, ["old/#"]);
+    }
+
+    #[test]
+    fn minute_windows() {
+        let mut w = Window::default();
+        for (second, n) in [(1000, 3), (1050, 2), (1200, 4), (1800, 5)] {
+            for _ in 0..n {
+                w.add(second);
+            }
+        }
+        // At 1810 (ages 810, 760, 610, 10): everything is within 15 min, only 1800 within 1 and 5 min.
+        assert_eq!(w.sums(1810), [5, 5, 14]);
+        // At 1300: 1800 lies in the future and does not count.
+        assert_eq!(w.sums(1300), [0, 6, 9]);
+        // 1900 lands in the bucket of 1000, which starts from zero again.
+        w.add(1900);
+        assert_eq!(w.sums(1900), [1, 6, 12]);
+    }
+
+    #[test]
+    fn filter_validation() {
+        use super::validate_filter as v;
+        for ok in ["#", "a/#", "+", "a/+/c", "+/+", "/a", "a//b", "$SYS/#", "spBv1.0/+/DDATA/#"] {
+            assert!(v(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "a/#/b", "a#", "#/a", "a/b#", "foo+", "a/+b/c", "a/b+/#"] {
+            assert!(v(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn readable_errors() {
+        use super::describe_error as d;
+        assert!(d("Mqtt state: Io error: Custom { kind: ConnectionAborted, error: \"connection closed by peer\" }")
+            .contains("closed"));
+        assert!(
+            d("I/O: Connection refused (os error 111)").contains("refused")
+                || d("I/O: Connection refused (os error 111)").contains("No broker")
+        );
+        assert!(d("invalid peer certificate: UnknownIssuer").contains("UnknownIssuer"));
+        assert_eq!(d("something else"), "something else");
+    }
 
     #[test]
     fn placeholders() {

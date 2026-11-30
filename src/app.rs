@@ -103,6 +103,8 @@ struct Tab {
     search_payload: bool,
     /// Subscription filters as edited in the connection bar.
     filters_edit: String,
+    /// Why the last edited filters were rejected.
+    filters_error: Option<String>,
     /// Retained topics waiting for a second click to be deleted.
     confirm_delete: Option<Vec<String>>,
     chart_field: Option<String>,
@@ -138,6 +140,7 @@ impl Tab {
             notice: None,
             search_payload: false,
             filters_edit: String::new(),
+            filters_error: None,
             confirm_delete: None,
             chart_field: None,
             chart: None,
@@ -314,11 +317,10 @@ impl App {
                         if tab.mon.status == Status::Connected && rate >= 0.5 {
                             ui.label(RichText::new(t!("tabs.rate", rate = format!("{rate:.0}"))).small().weak());
                         }
-                        if ui
-                            .add(egui::Button::new(RichText::new("×").small()).frame(false))
-                            .on_hover_text(t!("tabs.close"))
-                            .clicked()
-                        {
+                        let close_button = egui::Button::new(RichText::new("×").size(16.0))
+                            .frame(false)
+                            .min_size(egui::vec2(22.0, 22.0));
+                        if ui.add(close_button).on_hover_text(t!("tabs.close")).clicked() {
                             close = Some(i);
                         }
                     });
@@ -438,75 +440,146 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        let active = self.tab.mon.status != Status::Disconnected;
+        // Row 1: connection. Right-hand buttons first, so the left part only gets
+        // the remaining width and never slides under them.
         ui.horizontal(|ui| {
-            let active = self.tab.mon.status != Status::Disconnected;
-            let name = self.profile().name.clone();
-            ui.add_enabled_ui(!active, |ui| {
-                egui::ComboBox::from_id_salt("profile").selected_text(name).show_ui(ui, |ui| {
-                    for (i, p) in self.config.profiles.iter().enumerate() {
-                        ui.selectable_value(&mut self.tab.profile, i, p.name.as_str());
-                    }
-                });
-            });
-            if active {
-                if ui.button(t!("action.disconnect")).clicked() {
-                    self.disconnect();
-                }
-            } else if ui.button(t!("action.connect")).clicked() {
-                self.connect();
-            }
-
-            let (text, color) = match &self.tab.mon.status {
-                Status::Disconnected => (t!("status.disconnected").to_owned(), ui.visuals().weak_text_color()),
-                Status::Connecting => (t!("status.connecting").to_owned(), Color32::from_rgb(210, 160, 30)),
-                Status::Connected => (t!("status.connected").to_owned(), FRESH),
-                Status::Error(e) => (t!("status.error", error = e), ui.visuals().error_fg_color),
-            };
-            ui.label(RichText::new(text).color(color));
-            if active {
-                ui.label(RichText::new(&self.tab.mon.connection).monospace().weak());
-                ui.separator();
-                let paused = self.tab.mon.paused;
-                let label =
-                    if paused { t!("pause.resume", n = self.tab.mon.pending()) } else { t!("pause.pause").to_owned() };
-                if ui.selectable_label(paused, label).on_hover_text(t!("pause.hint")).clicked() {
-                    self.tab.mon.paused = !paused;
-                }
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.tab.filters_edit)
-                        .hint_text(t!("filters.hint"))
-                        .code_editor()
-                        .desired_width(220.0),
-                );
-                resp.clone().on_hover_text(t!("filters.tooltip"));
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    let text = self.tab.filters_edit.clone();
-                    self.tab.mon.set_filters(&text);
-                    self.tab.filters_edit = self.tab.mon.filters.clone();
-                }
-                if let Some(r) = self.tab.mon.repeat.filter(|r| r.running) {
-                    let total = if r.total == 0 { "∞".to_owned() } else { r.total.to_string() };
-                    ui.label(RichText::new(t!("repeat.status", sent = r.sent, total = total)).monospace().small());
-                    if ui.small_button(t!("repeat.stop")).clicked() {
-                        self.tab.mon.stop_repeat();
-                    }
-                }
-            }
-            if let Some(n) = self.tab.notice.as_ref().or(self.tab.mon.notice.as_ref()) {
-                let warn = ui.visuals().warn_fg_color;
-                ui.label(RichText::new(n).color(warn));
-            }
-
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(t!("action.profiles")).clicked() {
+                if ui.button(t!("action.settings")).clicked() {
                     self.edit = self.tab.profile;
                     self.show_profiles = true;
                 }
                 if ui.button(t!("action.clear")).on_hover_text(t!("action.clear_hint")).clicked() {
                     self.clear();
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.connection_row(ui, active));
             });
         });
+        // Row 2: tools for the running connection, and notices.
+        let notice = self.tab.notice.clone().or_else(|| self.tab.mon.notice.clone());
+        if active || notice.is_some() {
+            ui.horizontal(|ui| {
+                if active {
+                    self.session_row(ui);
+                }
+                if let Some(n) = notice {
+                    let warn = ui.visuals().warn_fg_color;
+                    ui.add(egui::Label::new(RichText::new(n).color(warn)).truncate());
+                }
+            });
+        }
+    }
+
+    fn connection_row(&mut self, ui: &mut Ui, active: bool) {
+        let name = self.profile().name.clone();
+        let mut create = false;
+        ui.add_enabled_ui(!active, |ui| {
+            egui::ComboBox::from_id_salt("profile").selected_text(name).show_ui(ui, |ui| {
+                for (i, p) in self.config.profiles.iter().enumerate() {
+                    ui.selectable_value(&mut self.tab.profile, i, p.name.as_str());
+                }
+                ui.separator();
+                if ui.selectable_label(false, t!("profiles.new_entry")).clicked() {
+                    create = true;
+                }
+            });
+        });
+        if ui.small_button(t!("profiles.edit_button")).on_hover_text(t!("profiles.edit_hint")).clicked() {
+            self.edit = self.tab.profile;
+            self.show_profiles = true;
+        }
+        if ui.small_button(t!("profiles.new_button")).on_hover_text(t!("profiles.new_hint")).clicked() {
+            create = true;
+        }
+        if create {
+            self.new_profile(None);
+        }
+        if active {
+            if ui.button(t!("action.disconnect")).clicked() {
+                self.disconnect();
+            }
+        } else if ui.button(t!("action.connect")).clicked() {
+            self.connect();
+        }
+        let (text, color) = match &self.tab.mon.status {
+            Status::Disconnected => (t!("status.disconnected").to_owned(), ui.visuals().weak_text_color()),
+            Status::Connecting => (t!("status.connecting").to_owned(), Color32::from_rgb(210, 160, 30)),
+            Status::Connected => (t!("status.connected").to_owned(), FRESH),
+            Status::Error(e) => (t!("status.error", error = e), ui.visuals().error_fg_color),
+        };
+        ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+        if active {
+            ui.add(egui::Label::new(RichText::new(&self.tab.mon.connection).monospace().weak()).truncate());
+        }
+    }
+
+    fn session_row(&mut self, ui: &mut Ui) {
+        let paused = self.tab.mon.paused;
+        let label = if paused { t!("pause.resume", n = self.tab.mon.pending()) } else { t!("pause.pause").to_owned() };
+        if ui.selectable_label(paused, label).on_hover_text(t!("pause.hint")).clicked() {
+            self.tab.mon.paused = !paused;
+        }
+        ui.separator();
+        ui.label(t!("filters.label"));
+        let width = (ui.available_width() - 320.0).clamp(120.0, 480.0);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.tab.filters_edit)
+                .hint_text(t!("filters.hint"))
+                .code_editor()
+                .desired_width(width),
+        );
+        resp.clone().on_hover_text(t!("filters.tooltip"));
+        let mut apply = None;
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            apply = Some(self.tab.filters_edit.clone());
+        }
+        let recent = self.config.profiles[self.tab.profile].recent_filters.clone();
+        if !recent.is_empty() {
+            egui::ComboBox::from_id_salt("filter_history")
+                .selected_text(t!("filters.recent"))
+                .show_ui(ui, |ui| {
+                    for f in &recent {
+                        if ui.selectable_label(false, RichText::new(f).monospace()).clicked() {
+                            apply = Some(f.clone());
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(t!("filters.recent_hint"));
+        }
+        if let Some(text) = apply {
+            self.apply_filters(&text);
+        }
+        if let Some(e) = &self.tab.filters_error {
+            let color = ui.visuals().error_fg_color;
+            ui.add(egui::Label::new(RichText::new(e).color(color)).truncate());
+        }
+        if let Some(r) = self.tab.mon.repeat.filter(|r| r.running) {
+            ui.separator();
+            let total = if r.total == 0 { "∞".to_owned() } else { r.total.to_string() };
+            ui.label(RichText::new(t!("repeat.status", sent = r.sent, total = total)).monospace().small());
+            if ui.small_button(t!("repeat.stop")).clicked() {
+                self.tab.mon.stop_repeat();
+            }
+        }
+    }
+
+    /// Applies subscription filters live and remembers them in the profile. On
+    /// an invalid filter the text stays in the field for correcting.
+    fn apply_filters(&mut self, text: &str) {
+        match self.tab.mon.set_filters(text) {
+            Ok(()) => {
+                self.tab.filters_edit = self.tab.mon.filters.clone();
+                self.tab.filters_error = None;
+                let filters = self.tab.mon.filters.clone();
+                self.config.profiles[self.tab.profile].remember_filters(&filters);
+                self.save_config();
+            }
+            Err(e) => {
+                self.tab.filters_edit = text.to_owned();
+                self.tab.filters_error = Some(e);
+            }
+        }
     }
 
     fn status_bar(&self, ui: &mut Ui) {
@@ -519,6 +592,8 @@ impl App {
                 t!("bar.rate", rate = format!("{:.0}", self.tab.mon.rate())),
                 t!("bar.memory", used = fmt::bytes(t.bytes), budget = fmt::bytes(t.budget)),
             ];
+            let [m1, m5, m15] = self.tab.mon.last_minutes;
+            parts.push(t!("bar.last_minutes", m1 = fmt::count(m1), m5 = fmt::count(m5), m15 = fmt::count(m15)));
             if self.tab.mon.dropped > 0 {
                 parts.push(t!("bar.dropped", n = self.tab.mon.dropped));
             }
@@ -930,69 +1005,75 @@ impl App {
                 });
         }
 
-        // What changed since the previous message of this topic.
-        let idx = node.history.binary_search_by_key(&msg.seq, |e| e.seq).unwrap_or(0);
-        if idx > 0 {
-            let changes = mqtt_manager::analysis::diff(&node.history[idx - 1].payload, &msg.payload);
-            if !changes.is_empty() {
-                egui::CollapsingHeader::new(RichText::new(t!("diff.title", n = changes.len())).small())
-                    .id_salt("msg_diff")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for line in &changes {
-                            ui.label(RichText::new(line).monospace().small());
-                        }
-                    });
-            }
-        }
-
-        // Numeric values over the stored history.
-        let fields = mqtt_manager::analysis::numeric_fields(&newest.payload);
-        if !fields.is_empty() && node.history.len() > 1 {
-            egui::CollapsingHeader::new(RichText::new(t!("chart.title")).small())
-                .id_salt("msg_chart")
-                .default_open(true)
-                .show(ui, |ui| {
-                    let field = match &self.tab.chart_field {
-                        Some(f) if fields.contains(f) => f.clone(),
-                        _ => fields[0].clone(),
-                    };
-                    if fields.len() > 1 || !field.is_empty() {
-                        egui::ComboBox::from_id_salt("chart_field").selected_text(field.as_str()).show_ui(ui, |ui| {
-                            for f in &fields {
-                                if ui.selectable_label(*f == field, f.as_str()).clicked() {
-                                    self.tab.chart_field = Some(f.clone());
-                                }
-                            }
-                        });
-                    }
-                    let key = (id, newest.seq, field.clone());
-                    if self.tab.chart.as_ref().map(|c| (c.0, c.1, c.2.clone())) != Some(key) {
-                        let points = self.tab.mon.series(id, &field);
-                        self.tab.chart = Some((id, newest.seq, field, points));
-                    }
-                    if let Some((_, _, _, points)) = &self.tab.chart {
-                        let t0 = points.first().map_or(0.0, |p| p[0]);
-                        let rel: Vec<[f64; 2]> = points.iter().map(|p| [p[0] - t0, p[1]]).collect();
-                        egui_plot::Plot::new(("chart", self.tab.uid))
-                            .height(140.0)
-                            .allow_scroll(false)
-                            .x_axis_label(t!("chart.seconds"))
-                            .show(ui, |plot| plot.line(egui_plot::Line::new(egui_plot::PlotPoints::from(rel))));
-                    }
-                });
-        }
-
-        if self.tab.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.tab.view)) {
-            self.tab.rendered = Some((msg.seq, self.tab.view, payload::render_for(&msg.payload, self.tab.view, &path)));
-        }
-        let text = self.tab.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
-        let max_h = ui.available_height() * 0.45;
+        // Diff, chart and payload share one scroll area of at most 60 % of the
+        // height, so the history below always keeps its space (small windows).
+        let upper = ui.available_height() * 0.6;
         egui::ScrollArea::vertical()
-            .id_salt(("payload", self.tab.uid))
-            .max_height(max_h)
+            .id_salt(("details", self.tab.uid))
+            .max_height(upper)
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                // What changed since the previous message of this topic.
+                let idx = node.history.binary_search_by_key(&msg.seq, |e| e.seq).unwrap_or(0);
+                if idx > 0 {
+                    let changes = mqtt_manager::analysis::diff(&node.history[idx - 1].payload, &msg.payload);
+                    if !changes.is_empty() {
+                        egui::CollapsingHeader::new(RichText::new(t!("diff.title", n = changes.len())).small())
+                            .id_salt("msg_diff")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for line in &changes {
+                                    ui.label(RichText::new(line).monospace().small());
+                                }
+                            });
+                    }
+                }
+
+                // Numeric values over the stored history.
+                let fields = mqtt_manager::analysis::numeric_fields(&newest.payload);
+                if !fields.is_empty() && node.history.len() > 1 {
+                    egui::CollapsingHeader::new(RichText::new(t!("chart.title")).small())
+                        .id_salt("msg_chart")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let field = match &self.tab.chart_field {
+                                Some(f) if fields.contains(f) => f.clone(),
+                                _ => fields[0].clone(),
+                            };
+                            if fields.len() > 1 || !field.is_empty() {
+                                egui::ComboBox::from_id_salt("chart_field").selected_text(field.as_str()).show_ui(
+                                    ui,
+                                    |ui| {
+                                        for f in &fields {
+                                            if ui.selectable_label(*f == field, f.as_str()).clicked() {
+                                                self.tab.chart_field = Some(f.clone());
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                            let key = (id, newest.seq, field.clone());
+                            if self.tab.chart.as_ref().map(|c| (c.0, c.1, c.2.clone())) != Some(key) {
+                                let points = self.tab.mon.series(id, &field);
+                                self.tab.chart = Some((id, newest.seq, field, points));
+                            }
+                            if let Some((_, _, _, points)) = &self.tab.chart {
+                                let t0 = points.first().map_or(0.0, |p| p[0]);
+                                let rel: Vec<[f64; 2]> = points.iter().map(|p| [p[0] - t0, p[1]]).collect();
+                                egui_plot::Plot::new(("chart", self.tab.uid))
+                                    .height(110.0)
+                                    .allow_scroll(false)
+                                    .x_axis_label(t!("chart.seconds"))
+                                    .show(ui, |plot| plot.line(egui_plot::Line::new(egui_plot::PlotPoints::from(rel))));
+                            }
+                        });
+                }
+
+                if self.tab.rendered.as_ref().map(|(s, v, _)| (*s, *v)) != Some((msg.seq, self.tab.view)) {
+                    self.tab.rendered =
+                        Some((msg.seq, self.tab.view, payload::render_for(&msg.payload, self.tab.view, &path)));
+                }
+                let text = self.tab.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
                 let mut s = text;
                 ui.add(egui::TextEdit::multiline(&mut s).code_editor().desired_width(f32::INFINITY));
             });
@@ -1229,41 +1310,79 @@ impl App {
         ui.add_space(4.0);
     }
 
+    /// Adds a profile (empty, or a copy of `from`) and opens it for editing. A
+    /// disconnected tab switches to it right away.
+    fn new_profile(&mut self, from: Option<usize>) {
+        let mut profile = match from {
+            Some(i) => self.config.profiles[i].clone(),
+            None => Profile::default(),
+        };
+        let base = match from {
+            Some(_) => t!("profiles.copy_name", name = profile.name),
+            None => t!("profiles.new_name").to_owned(),
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.config.profile_index(&name).is_some() {
+            name = format!("{base} {n}");
+            n += 1;
+        }
+        profile.name = name;
+        self.config.profiles.push(profile);
+        self.edit = self.config.profiles.len() - 1;
+        if self.tab.mon.status == Status::Disconnected {
+            self.tab.profile = self.edit;
+        }
+        self.show_profiles = true;
+    }
+
+    fn delete_profile(&mut self, removed: usize) {
+        if self.config.profiles.len() <= 1 {
+            return;
+        }
+        self.config.profiles.remove(removed);
+        let len = self.config.profiles.len();
+        self.edit = self.edit.min(len - 1);
+        for tab in std::iter::once(&mut self.tab).chain(self.tabs.iter_mut()) {
+            if tab.profile > removed {
+                tab.profile -= 1;
+            }
+            tab.profile = tab.profile.min(len - 1);
+        }
+        self.config.selected = self.config.selected.min(len - 1);
+    }
+
     fn profiles_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_profiles;
         let mut save = false;
         egui::Window::new(t!("profiles.title")).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (i, p) in self.config.profiles.iter().enumerate() {
-                    if ui.selectable_label(self.edit == i, p.name.as_str()).clicked() {
-                        self.edit = i;
+            // Which profile is edited, and the actions on profiles, in one row.
+            let mut action = None;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t!("profiles.editing")).strong());
+                let current = self.config.profiles.get(self.edit).map_or(String::new(), |p| p.name.clone());
+                egui::ComboBox::from_id_salt("edit_profile").selected_text(current).width(200.0).show_ui(ui, |ui| {
+                    for (i, p) in self.config.profiles.iter().enumerate() {
+                        ui.selectable_value(&mut self.edit, i, p.name.as_str());
                     }
+                });
+                if ui.button(t!("profiles.new_button")).clicked() {
+                    action = Some(0);
                 }
-                ui.separator();
-                if ui.small_button(t!("profiles.presets")).on_hover_text(t!("profiles.presets_hint")).clicked() {
-                    let n = self.config.add_public_presets();
-                    self.tab.notice = Some(t!("profiles.presets_added", n = n));
-                }
-                if ui.small_button(t!("action.new")).clicked() {
-                    self.config.profiles.push(Profile { name: t!("profiles.new_name").into(), ..Profile::default() });
-                    self.edit = self.config.profiles.len() - 1;
+                if ui.button(t!("profiles.duplicate")).clicked() {
+                    action = Some(1);
                 }
                 let can_delete = self.config.profiles.len() > 1;
-                if ui.add_enabled(can_delete, egui::Button::new(t!("action.delete")).small()).clicked() {
-                    let removed = self.edit;
-                    self.config.profiles.remove(removed);
-                    self.edit = self.edit.min(self.config.profiles.len() - 1);
-                    for tab in std::iter::once(&mut self.tab).chain(self.tabs.iter_mut()) {
-                        if tab.profile > removed {
-                            tab.profile -= 1;
-                        }
-                        tab.profile = tab.profile.min(self.config.profiles.len() - 1);
-                    }
-                    if self.config.selected >= self.config.profiles.len() {
-                        self.config.selected = self.config.profiles.len() - 1;
-                    }
+                if ui.add_enabled(can_delete, egui::Button::new(t!("action.delete"))).clicked() {
+                    action = Some(2);
                 }
             });
+            match action {
+                Some(0) => self.new_profile(None),
+                Some(1) => self.new_profile(Some(self.edit)),
+                Some(2) => self.delete_profile(self.edit),
+                _ => {}
+            }
             ui.separator();
             self.edit = self.edit.min(self.config.profiles.len() - 1);
             let p = &mut self.config.profiles[self.edit];
@@ -1389,8 +1508,19 @@ impl App {
             });
             ui.add_space(4.0);
             ui.label(RichText::new(t!("profiles.mock_hint")).small().weak());
+            if let Some(path) = mqtt_manager::config::path() {
+                let path = path.display().to_string();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t!("profiles.config_file")).small().weak());
+                    ui.add(egui::Label::new(RichText::new(&path).monospace().small()).selectable(true));
+                    if ui.small_button(t!("action.copy")).clicked() {
+                        ui.output_mut(|o| o.copied_text = path.clone());
+                    }
+                });
+            }
             ui.label(RichText::new(t!("profiles.password_hint")).small().weak());
             ui.separator();
+            ui.label(RichText::new(t!("profiles.general")).strong());
             egui::Grid::new("limits").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label(t!("profiles.theme"));
                 ui.horizontal(|ui| {
@@ -1526,6 +1656,14 @@ impl eframe::App for App {
         let start = Instant::now();
         // Background tabs keep receiving; their memory is bounded the same way.
         self.tab.mon.ingest();
+        if std::mem::take(&mut self.tab.mon.filters_reverted) {
+            // The broker refused the new filters: show and remember the ones in use.
+            let bad = std::mem::replace(&mut self.tab.filters_edit, self.tab.mon.filters.clone());
+            let profile = &mut self.config.profiles[self.tab.profile];
+            profile.recent_filters.retain(|f| *f != bad);
+            profile.remember_filters(&self.tab.mon.filters);
+            self.save_config();
+        }
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != self.active {
                 tab.mon.ingest();

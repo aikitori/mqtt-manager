@@ -65,6 +65,11 @@ pub struct Monitor {
     /// Current subscription filters, as entered.
     pub filters: String,
     pub repeat: Option<RepeatStatus>,
+    /// Messages received in the last 1, 5 and 15 minutes.
+    pub last_minutes: [u64; 3],
+    /// Set when the connection fell back to the previous filters; the frontend
+    /// updates its field and clears the flag.
+    pub filters_reverted: bool,
 }
 
 impl Monitor {
@@ -88,6 +93,8 @@ impl Monitor {
             paused: false,
             filters: String::new(),
             repeat: None,
+            last_minutes: [0; 3],
+            filters_reverted: false,
         }
     }
 
@@ -102,6 +109,11 @@ impl Monitor {
 
     pub fn connect(&mut self, profile: &Profile) {
         self.clear();
+        // A profile with an invalid filter would be rejected on every reconnect.
+        if let Some(err) = profile.filters().iter().find_map(|f| crate::mqtt::validate_filter(f).err()) {
+            self.status = Status::Error(err);
+            return;
+        }
         self.dropped = 0;
         self.notice = None;
         self.protocol = profile.protocol;
@@ -153,6 +165,12 @@ impl Monitor {
             if let Some(r) = inbox.repeat.take() {
                 self.repeat = Some(r);
             }
+            if let Some(f) = inbox.reverted.take() {
+                self.filters = f.join(" ");
+                self.connection = format!("{} · filter {}", self.connection_base, self.filters);
+                self.filters_reverted = true;
+            }
+            self.last_minutes = inbox.window.sums((now_ms() / 1000) as u64);
             self.dropped = inbox.dropped;
             if let Some(n) = inbox.notice.take() {
                 self.notice = Some(n);
@@ -184,14 +202,21 @@ impl Monitor {
         self.inbox.lock().expect("inbox").messages.len()
     }
 
-    /// Changes the subscription filters of the running connection.
-    pub fn set_filters(&mut self, text: &str) -> bool {
+    /// Changes the subscription filters of the running connection. Invalid
+    /// filters are rejected with a message and the current ones stay active.
+    pub fn set_filters(&mut self, text: &str) -> Result<(), String> {
         let filters: Vec<String> =
             text.split([',', ' ', '\t', '\n']).filter(|f| !f.is_empty()).map(String::from).collect();
         let filters = if filters.is_empty() { vec!["#".to_owned()] } else { filters };
+        for f in &filters {
+            crate::mqtt::validate_filter(f)?;
+        }
+        if !self.backend.send(Command::SetFilters(filters.clone())) {
+            return Err(crate::t!("publish.not_connected").to_owned());
+        }
         self.filters = filters.join(" ");
         self.connection = format!("{} · filter {}", self.connection_base, self.filters);
-        self.backend.send(Command::SetFilters(filters))
+        Ok(())
     }
 
     pub fn start_repeat(&mut self, spec: RepeatSpec) -> bool {
@@ -298,6 +323,15 @@ pub fn export_path(profile: &str, topic: &str) -> std::path::PathBuf {
 }
 
 pub mod fmt {
+    /// Compact count: 950, 12.3k, 4.5M.
+    pub fn count(n: u64) -> String {
+        match n {
+            n if n < 1000 => n.to_string(),
+            n if n < 1_000_000 => format!("{:.1}k", n as f64 / 1000.0),
+            n => format!("{:.1}M", n as f64 / 1_000_000.0),
+        }
+    }
+
     use chrono::{DateTime, Local};
 
     pub fn time(ms: i64, fmt: &str) -> String {

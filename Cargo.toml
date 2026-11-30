@@ -52,6 +52,9 @@ lto = "thin"
 rcgen = "0.13"
 rumqttd = "0.19"
 
+[build-dependencies]
+embed-resource = "3"
+
 
 [package.metadata.deb]
 maintainer = "aikitori <88290076+aikitori@users.noreply.github.com>"
@@ -65,5 +68,7 @@ assets = [
     ["target/release/mqtt-manager", "usr/bin/", "755"],
     ["target/release/mqtt-manager-tui", "usr/bin/", "755"],
     ["packaging/mqtt-manager.desktop", "usr/share/applications/", "644"],
+    ["assets/icon-256.png", "usr/share/icons/hicolor/256x256/apps/mqtt-manager.png", "644"],
+    ["assets/icon.svg", "usr/share/icons/hicolor/scalable/apps/mqtt-manager.svg", "644"],
     ["README.md", "usr/share/doc/mqtt-manager/README.md", "644"],
 ]

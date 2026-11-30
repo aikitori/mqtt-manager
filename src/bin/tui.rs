@@ -345,6 +345,15 @@ impl Tui {
     /// Takes in new messages for all tabs; returns true if anything arrived.
     fn ingest_all(&mut self) -> bool {
         let mut any = self.tab.mon.ingest() > 0;
+        if std::mem::take(&mut self.tab.mon.filters_reverted) {
+            // The broker refused the new filters: remember the ones in use instead.
+            let filters = self.tab.mon.filters.clone();
+            self.tab.profile.remember_filters(&filters);
+            if let Some(i) = self.config.profile_index(&self.tab.profile.name) {
+                self.config.profiles[i].remember_filters(&filters);
+                let _ = self.config.save();
+            }
+        }
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != self.active {
                 any |= tab.mon.ingest() > 0;
@@ -434,9 +443,35 @@ impl Tui {
                 KeyCode::Esc => self.mode = Mode::Normal,
                 KeyCode::Enter => {
                     let text = self.sub_edit.clone();
-                    self.tab.mon.set_filters(&text);
-                    self.notice = Some(t!("tui.filters_set", filters = self.tab.mon.filters.clone()));
+                    if let Err(e) = self.tab.mon.set_filters(&text) {
+                        // Stay in the prompt so the filter can be corrected.
+                        self.notice = Some(e);
+                        return;
+                    }
+                    let filters = self.tab.mon.filters.clone();
+                    self.notice = Some(t!("tui.filters_set", filters = filters.clone()));
+                    // Remember in the profile (and the saved config) for the next connect.
+                    self.tab.profile.remember_filters(&filters);
+                    if let Some(i) = self.config.profile_index(&self.tab.profile.name) {
+                        self.config.profiles[i].remember_filters(&filters);
+                        if let Err(e) = self.config.save() {
+                            self.notice = Some(t!("config.not_saved", error = e));
+                        }
+                    }
                     self.mode = Mode::Normal;
+                }
+                // Up/Down page through the filters used before.
+                KeyCode::Up | KeyCode::Down => {
+                    let recent = &self.tab.profile.recent_filters;
+                    if !recent.is_empty() {
+                        let pos = recent.iter().position(|f| *f == self.sub_edit);
+                        let next = match (pos, k.code) {
+                            (None, _) => 0,
+                            (Some(p), KeyCode::Up) => (p + 1).min(recent.len() - 1),
+                            (Some(p), _) => p.saturating_sub(1),
+                        };
+                        self.sub_edit = recent[next].clone();
+                    }
                 }
                 KeyCode::Backspace => {
                     self.sub_edit.pop();
@@ -898,7 +933,8 @@ impl Tui {
                 f.render_widget(Clear, area);
                 let block = Block::bordered()
                     .border_style(Style::new().fg(Color::Cyan))
-                    .title(format!(" {} ", t!("filters.tooltip")));
+                    .title(format!(" {} ", t!("filters.tooltip")))
+                    .title_bottom(format!(" {} ", t!("tui.filter_history")));
                 f.render_widget(Paragraph::new(format!("{}▏", self.sub_edit)).block(block), area);
             }
             _ => {}
@@ -1067,6 +1103,8 @@ impl Tui {
                 Line::from(t!("details.select_tui")),
                 Line::from(""),
                 Line::from(t!("details.config", n = self.config.profiles.len())).fg(Color::DarkGray),
+                Line::from(mqtt_manager::config::path().map(|p| p.display().to_string()).unwrap_or_default())
+                    .fg(Color::DarkGray),
             ]);
             f.render_widget(Paragraph::new(text).block(block), info.union(body).union(history));
             return;
@@ -1206,6 +1244,11 @@ impl Tui {
             t!("bar.rate", rate = format!("{:.0}", self.tab.mon.rate())),
             t!("bar.memory", used = fmt::bytes(t.bytes), budget = fmt::bytes(t.budget)),
         );
+        let [m1, m5, m15] = self.tab.mon.last_minutes;
+        left.push_str(&format!(
+            " · {}",
+            t!("bar.last_minutes", m1 = fmt::count(m1), m5 = fmt::count(m5), m15 = fmt::count(m15))
+        ));
         if self.tab.mon.dropped > 0 {
             left.push_str(&format!(" · {}", t!("bar.dropped", n = self.tab.mon.dropped)));
         }
