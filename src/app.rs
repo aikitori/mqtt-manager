@@ -1156,6 +1156,15 @@ impl App {
                             if series.len() > 1 {
                                 plot = plot.legend(egui_plot::Legend::default());
                             }
+                            // A flat series (all values equal) has no height; egui_plot would then take the
+                            // x range (seconds, i.e. huge) as y range. Give it a sensible margin instead.
+                            let ys = series.iter().flat_map(|(_, p)| p.iter().map(|p| p[1]));
+                            let (lo, hi) =
+                                ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
+                            if lo.is_finite() && hi - lo < 1e-9 {
+                                let pad = (lo.abs() * 0.1).max(1.0);
+                                plot = plot.include_y(lo - pad).include_y(hi + pad);
+                            }
                             if time {
                                 // One line: egui_plot draws the label above the pointer, a second line is cut off at the top.
                                 plot = plot
