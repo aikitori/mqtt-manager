@@ -31,7 +31,8 @@ inspect the history of every topic and publish messages, over MQTT 3.1.1 or MQTT
 - Payload views: pretty JSON, text, hex, Base64, MessagePack, CBOR, raw Protobuf and Sparkplug B
   (detected automatically on `spBv1.0/` topics)
 - What changed since the previous message (JSON field diff with numeric deltas) and a chart of numeric
-  values over the history (sparkline in the TUI)
+  values over the history (sparkline in the TUI); a payload that is a JSON array (`[{"time": …, "v": 1}, …]`
+  or `[[1700000000, {…}], …]`) is charted from its own rows over time. Click a key in the payload to chart it
 - MQTT 5 properties: content type, response topic, correlation data, expiry, user properties
 - Export a topic or subtree as JSON Lines
 

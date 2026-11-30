@@ -20,6 +20,11 @@ const RETAINED: &[(&str, &str)] = &[
     ("zigbee2mqtt/bridge/state", r#"{"state":"online"}"#),
     ("deep/a/b/c/d/e/f", "deeply nested"),
     ("$SYS/broker/version", "mock 1.0"),
+    // A series inside one payload: [Unix seconds, values] rows, charted from the array.
+    (
+        "demo/series",
+        r#"[[1700000000,{"value":1}],[1700000900,{"value":3}],[1700001800,{"value":2}],[1700002700,{"value":5}]]"#,
+    ),
 ];
 
 /// What the mock delivers: subscription state and the retained store, like a broker.

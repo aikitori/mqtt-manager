@@ -111,6 +111,10 @@ struct Tab {
     chart_field: Option<String>,
     /// (topic, newest seq, field) -> points; rebuilt only when one of them changes.
     chart: Option<(NodeId, u64, String, Vec<[f64; 2]>)>,
+    /// (message seq, series inside a top-level JSON array payload).
+    rows_chart: Option<(u64, Option<mqtt_manager::analysis::Rows>)>,
+    /// A key was clicked in the payload: open the chart on the next frame.
+    chart_open: bool,
     show_repeat: bool,
     repeat_interval: u64,
     repeat_count: u64,
@@ -145,6 +149,8 @@ impl Tab {
             confirm_delete: None,
             chart_field: None,
             chart: None,
+            rows_chart: None,
+            chart_open: false,
             show_repeat: false,
             repeat_interval: 1000,
             repeat_count: 10,
@@ -1060,12 +1066,23 @@ impl App {
                     }
                 }
 
-                // Numeric values over the stored history.
-                let fields = mqtt_manager::analysis::numeric_fields(&newest.payload);
-                if !fields.is_empty() && node.history.len() > 1 {
+                // A top-level JSON array charts the values inside this message,
+                // anything else numeric values over the stored history.
+                if self.tab.rows_chart.as_ref().map(|r| r.0) != Some(msg.seq) {
+                    self.tab.rows_chart = Some((msg.seq, mqtt_manager::analysis::rows(&msg.payload)));
+                }
+                let in_msg = self.tab.rows_chart.as_ref().and_then(|r| r.1.as_ref());
+                let fields: Vec<String> = match in_msg {
+                    Some(rows) => rows.series.iter().map(|s| s.0.clone()).collect(),
+                    None if node.history.len() > 1 => mqtt_manager::analysis::numeric_fields(&newest.payload),
+                    None => Vec::new(),
+                };
+                if !fields.is_empty() {
+                    let open = std::mem::take(&mut self.tab.chart_open);
                     egui::CollapsingHeader::new(RichText::new(t!("chart.title")).small())
                         .id_salt("msg_chart")
                         .default_open(true)
+                        .open(open.then_some(true))
                         .show(ui, |ui| {
                             let field = match &self.tab.chart_field {
                                 Some(f) if fields.contains(f) => f.clone(),
@@ -1083,6 +1100,21 @@ impl App {
                                     },
                                 );
                             }
+                            let plot = egui_plot::Plot::new(("chart", self.tab.uid)).height(110.0).allow_scroll(false);
+                            if let Some(rows) = in_msg {
+                                let points = rows.series.iter().find(|s| s.0 == field).map(|s| s.1.clone());
+                                let line =
+                                    egui_plot::Line::new(egui_plot::PlotPoints::from(points.unwrap_or_default()));
+                                let plot = if rows.time {
+                                    plot.x_axis_formatter(|mark, range| time_label(mark.value, range)).label_formatter(
+                                        |_, p| format!("{}\n{}", fmt::time((p.x * 1000.0) as i64, "%d.%m. %H:%M"), p.y),
+                                    )
+                                } else {
+                                    plot
+                                };
+                                plot.show(ui, |plot| plot.line(line));
+                                return;
+                            }
                             let key = (id, newest.seq, field.clone());
                             if self.tab.chart.as_ref().map(|c| (c.0, c.1, c.2.clone())) != Some(key) {
                                 let points = self.tab.mon.series(id, &field);
@@ -1091,10 +1123,7 @@ impl App {
                             if let Some((_, _, _, points)) = &self.tab.chart {
                                 let t0 = points.first().map_or(0.0, |p| p[0]);
                                 let rel: Vec<[f64; 2]> = points.iter().map(|p| [p[0] - t0, p[1]]).collect();
-                                egui_plot::Plot::new(("chart", self.tab.uid))
-                                    .height(110.0)
-                                    .allow_scroll(false)
-                                    .x_axis_label(t!("chart.seconds"))
+                                plot.x_axis_label(t!("chart.seconds"))
                                     .show(ui, |plot| plot.line(egui_plot::Line::new(egui_plot::PlotPoints::from(rel))));
                             }
                         });
@@ -1106,7 +1135,14 @@ impl App {
                 }
                 let text = self.tab.rendered.as_ref().map(|r| r.2.as_str()).unwrap_or_default();
                 let mut s = text;
-                ui.add(egui::TextEdit::multiline(&mut s).code_editor().desired_width(f32::INFINITY));
+                let out = egui::TextEdit::multiline(&mut s).code_editor().desired_width(f32::INFINITY).show(ui);
+                // Clicking a key ("value": …) charts that field.
+                let clicked = out.cursor_range.filter(|_| out.response.clicked());
+                let key = clicked.and_then(|c| mqtt_manager::analysis::key_at(text, c.primary.ccursor.index));
+                if let Some(f) = key.and_then(|k| mqtt_manager::analysis::field_for_key(&fields, &k)) {
+                    self.tab.chart_field = Some(f.clone());
+                    self.tab.chart_open = true;
+                }
             });
 
         ui.separator();
@@ -1710,6 +1746,12 @@ fn apply_font(ctx: &egui::Context, font: UiFont) {
             }
         }
     });
+}
+
+/// Chart axis label for Unix seconds; the date only when the range spans days.
+fn time_label(secs: f64, range: &std::ops::RangeInclusive<f64>) -> String {
+    let format = if range.end() - range.start() > 86_400.0 { "%d.%m. %H:%M" } else { "%H:%M" };
+    fmt::time((secs * 1000.0) as i64, format)
 }
 
 /// Thin line chevron: `›` when collapsed, rotating to `⌄` when expanded.
