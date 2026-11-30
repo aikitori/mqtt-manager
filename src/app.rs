@@ -1107,9 +1107,16 @@ impl App {
                                 let points = rows.series.iter().find(|s| s.0 == field).map(|s| s.1.clone());
                                 let line =
                                     egui_plot::Line::new(egui_plot::PlotPoints::from(points.unwrap_or_default()));
+                                // One line: egui_plot draws the label above the pointer, a second line is cut off at the top.
                                 let plot = if rows.time {
                                     plot.x_axis_formatter(|mark, range| time_label(mark.value, range)).label_formatter(
-                                        |_, p| format!("{}\n{}", fmt::time((p.x * 1000.0) as i64, "%d.%m. %H:%M"), p.y),
+                                        |_, p| {
+                                            format!(
+                                                "{} · {}",
+                                                (p.y * 1000.0).round() / 1000.0,
+                                                fmt::time((p.x * 1000.0) as i64, "%d.%m. %H:%M")
+                                            )
+                                        },
                                     )
                                 } else {
                                     plot
