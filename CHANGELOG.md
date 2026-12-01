@@ -2,6 +2,15 @@
 
 All notable changes to mqtt-manager. Downloads are on the [releases page](https://github.com/aikitori/mqtt-manager/releases).
 
+## Not yet published
+
+### Fixed
+
+- In a narrow profiles window the **Duplicate** and **Delete** buttons wrap to the next line instead of running
+  off the edge.
+- **A copied profile leaves the client id empty**, so original and copy no longer kick each other off the
+  broker.
+
 ## [0.3.7](https://github.com/aikitori/mqtt-manager/releases/tag/v0.3.7) - 2026-12-01
 
 ### Fixed
