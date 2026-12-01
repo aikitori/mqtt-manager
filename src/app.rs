@@ -635,7 +635,7 @@ impl App {
                 t!("bar.memory", used = fmt::bytes(t.bytes), budget = fmt::bytes(t.budget)),
             ];
             let [m1, m5, m15] = self.tab.mon.last_minutes;
-            parts.push(t!("bar.last_minutes", m1 = fmt::count(m1), m5 = fmt::count(m5), m15 = fmt::count(m15)));
+            parts.push(t!("bar.last_minutes", m1 = fmt::rate(m1), m5 = fmt::rate(m5), m15 = fmt::rate(m15)));
             if self.tab.mon.dropped > 0 {
                 parts.push(t!("bar.dropped", n = self.tab.mon.dropped));
             }

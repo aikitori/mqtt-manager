@@ -8,6 +8,12 @@ All notable changes to mqtt-manager. Downloads are on the [releases page](https:
 
 - The **profiles and settings window can be made wider or narrower**; the input fields follow its width.
 
+### Changed
+
+- The footer shows **messages per minute, averaged over 1, 5 and 15 minutes**, computed like Mosquitto's
+  `$SYS/broker/load/messages/+/1min|5min|15min` (an exponential moving average), instead of the number of
+  messages in the last 1, 5 and 15 minutes.
+
 ### Fixed
 
 - In a narrow profiles window the **Duplicate** and **Delete** buttons wrap to the next line instead of running

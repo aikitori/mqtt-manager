@@ -10,44 +10,39 @@ use tokio::sync::mpsc as tmpsc;
 
 use crate::config::{Profile, Protocol};
 
-/// Messages received per second over the last 15 minutes (ring of one-second
-/// buckets), for the "last 1 / 5 / 15 minutes" figures.
-pub struct Window {
-    buckets: Box<[(u64, u32)]>,
+/// Received messages per minute as moving averages over 1, 5 and 15 minutes,
+/// computed like Mosquitto's `$SYS/broker/load/messages/+/{1,5,15}min`: on each
+/// update the rate since the last one decays into the average with
+/// `exp(-elapsed / span)`.
+#[derive(Default)]
+pub struct Load {
+    count: u64,
+    /// Time of the last update in ms, 0 before the first.
+    last: i64,
+    pub per_minute: [f64; 3],
 }
 
-impl Default for Window {
-    fn default() -> Self {
-        Self { buckets: vec![(0, 0); 900].into_boxed_slice() }
-    }
-}
-
-impl Window {
-    pub fn add(&mut self, second: u64) {
-        let slot = &mut self.buckets[(second % 900) as usize];
-        if slot.0 != second {
-            *slot = (second, 0);
-        }
-        slot.1 += 1;
+impl Load {
+    pub fn add(&mut self) {
+        self.count += 1;
     }
 
-    /// Messages in the last 60, 300 and 900 seconds before `now` (seconds).
-    pub fn sums(&self, now: u64) -> [u64; 3] {
-        let mut out = [0u64; 3];
-        for &(second, count) in self.buckets.iter() {
-            let age = now.wrapping_sub(second);
-            if count == 0 || age >= 900 {
-                continue;
-            }
-            out[2] += count as u64;
-            if age < 300 {
-                out[1] += count as u64;
-            }
-            if age < 60 {
-                out[0] += count as u64;
-            }
+    /// Folds the messages since the last update into the averages, at most once a second.
+    pub fn update(&mut self, now_ms: i64) {
+        if self.last == 0 {
+            self.last = now_ms;
+            return;
         }
-        out
+        let elapsed = (now_ms - self.last) as f64 / 1000.0;
+        if elapsed < 1.0 {
+            return;
+        }
+        let rate = self.count as f64 * 60.0 / elapsed;
+        for (avg, span) in self.per_minute.iter_mut().zip([60.0, 300.0, 900.0]) {
+            *avg = rate + (-elapsed / span).exp() * (*avg - rate);
+        }
+        self.count = 0;
+        self.last = now_ms;
     }
 }
 
@@ -205,7 +200,7 @@ pub struct Inbox {
     /// Subscription acknowledgements received so far (never reset).
     pub subacks: u64,
     /// Every received message, also while paused or dropped.
-    pub window: Window,
+    pub load: Load,
 }
 
 pub type SharedInbox = Arc<Mutex<Inbox>>;
@@ -290,7 +285,7 @@ impl Sink {
                 return;
             }
             let now = now_ms();
-            inbox.window.add((now / 1000) as u64);
+            inbox.load.add();
             if inbox.messages.len() >= MAX_PENDING {
                 inbox.dropped += 1;
                 return;
@@ -344,7 +339,7 @@ impl Backend {
         inbox.dropped = 0;
         inbox.notice = None;
         inbox.repeat = None;
-        inbox.window = Window::default();
+        inbox.load = Load::default();
         inbox.reverted = None;
         inbox.generation
     }
@@ -808,7 +803,7 @@ pub fn topic_matches(filter: &str, topic: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand, topic_matches, Window};
+    use super::{expand, topic_matches, Load};
 
     #[test]
     fn unconfirmed_filter_change_is_reverted_on_drop() {
@@ -830,20 +825,27 @@ mod tests {
     }
 
     #[test]
-    fn minute_windows() {
-        let mut w = Window::default();
-        for (second, n) in [(1000, 3), (1050, 2), (1200, 4), (1800, 5)] {
-            for _ in 0..n {
-                w.add(second);
-            }
+    fn load_average() {
+        let mut l = Load::default();
+        l.update(1_000);
+        // A steady 120 msg/min (2 per second) for three hours: all three averages approach 120.
+        for t in 1..=10800 {
+            l.add();
+            l.add();
+            l.update(1_000 + t * 1000);
         }
-        // At 1810 (ages 810, 760, 610, 10): everything is within 15 min, only 1800 within 1 and 5 min.
-        assert_eq!(w.sums(1810), [5, 5, 14]);
-        // At 1300: 1800 lies in the future and does not count.
-        assert_eq!(w.sums(1300), [0, 6, 9]);
-        // 1900 lands in the bucket of 1000, which starts from zero again.
-        w.add(1900);
-        assert_eq!(w.sums(1900), [1, 6, 12]);
+        for avg in l.per_minute {
+            assert!((avg - 120.0).abs() < 0.5, "{avg}");
+        }
+        // One silent minute: the 1-minute average drops to 120 / e, the 15-minute one barely moves.
+        l.update(1_000 + 10860 * 1000);
+        let e = std::f64::consts::E;
+        assert!((l.per_minute[0] - 120.0 / e).abs() < 0.5, "{:?}", l.per_minute);
+        assert!((l.per_minute[2] - 120.0 * (-60.0f64 / 900.0).exp()).abs() < 0.5, "{:?}", l.per_minute);
+        // Updates closer than a second apart are skipped.
+        l.add();
+        l.update(1_000 + 10860 * 1000 + 500);
+        assert_eq!(l.count, 1);
     }
 
     #[test]

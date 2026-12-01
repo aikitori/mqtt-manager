@@ -67,8 +67,8 @@ pub struct Monitor {
     /// Current subscription filters, as entered.
     pub filters: String,
     pub repeat: Option<RepeatStatus>,
-    /// Messages received in the last 1, 5 and 15 minutes.
-    pub last_minutes: [u64; 3],
+    /// Received messages per minute, averaged over 1, 5 and 15 minutes (Mosquitto's load).
+    pub last_minutes: [f64; 3],
     /// Set when the connection fell back to the previous filters; the frontend
     /// updates its field and clears the flag.
     pub filters_reverted: bool,
@@ -96,7 +96,7 @@ impl Monitor {
             paused: false,
             filters: String::new(),
             repeat: None,
-            last_minutes: [0; 3],
+            last_minutes: [0.0; 3],
             filters_reverted: false,
         }
     }
@@ -173,7 +173,8 @@ impl Monitor {
                 self.connection = format!("{} · filter {}", self.connection_base, self.filters);
                 self.filters_reverted = true;
             }
-            self.last_minutes = inbox.window.sums((now_ms() / 1000) as u64);
+            inbox.load.update(now_ms());
+            self.last_minutes = inbox.load.per_minute;
             self.dropped = inbox.dropped;
             self.subacks = inbox.subacks;
             if let Some(n) = inbox.notice.take() {
@@ -328,6 +329,15 @@ pub fn export_path(profile: &str, topic: &str) -> std::path::PathBuf {
 
 pub mod fmt {
     /// Compact count: 950, 12.3k, 4.5M.
+    /// A rate such as messages per minute: one decimal below 10, else like [`count`].
+    pub fn rate(r: f64) -> String {
+        if r < 10.0 {
+            format!("{r:.1}")
+        } else {
+            count(r.round() as u64)
+        }
+    }
+
     pub fn count(n: u64) -> String {
         match n {
             n if n < 1000 => n.to_string(),

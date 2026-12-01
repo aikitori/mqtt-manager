@@ -1255,7 +1255,7 @@ impl Tui {
         let [m1, m5, m15] = self.tab.mon.last_minutes;
         left.push_str(&format!(
             " · {}",
-            t!("bar.last_minutes", m1 = fmt::count(m1), m5 = fmt::count(m5), m15 = fmt::count(m15))
+            t!("bar.last_minutes", m1 = fmt::rate(m1), m5 = fmt::rate(m5), m15 = fmt::rate(m15))
         ));
         if self.tab.mon.dropped > 0 {
             left.push_str(&format!(" · {}", t!("bar.dropped", n = self.tab.mon.dropped)));
