@@ -4,6 +4,10 @@ All notable changes to mqtt-manager. Downloads are on the [releases page](https:
 
 ## Not yet published
 
+### New
+
+- The **profiles and settings window can be made wider or narrower**; the input fields follow its width.
+
 ### Fixed
 
 - In a narrow profiles window the **Duplicate** and **Delete** buttons wrap to the next line instead of running

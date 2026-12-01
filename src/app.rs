@@ -1497,10 +1497,14 @@ impl App {
         let mut save = false;
         // At large UI scale the window outgrows the screen: scroll so the scale slider stays reachable.
         let screen = ctx.screen_rect().size();
-        egui::Window::new(t!("profiles.title")).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        // Width adjustable by the user, the fields follow it; the height follows the content.
+        let window = egui::Window::new(t!("profiles.title")).open(&mut open).collapsible(false);
+        window.resizable([true, false]).default_width(460.0).show(ctx, |ui| {
             let (w, h) = (screen.x - 40.0, screen.y - 80.0);
             // min_scrolled_height: use the screen height when needed, else shrink to the content.
             let scroll = egui::ScrollArea::both().max_width(w).max_height(h).min_scrolled_height(h);
+            // Fill the window's width instead of shrinking to the content, so widening it has an effect.
+            let scroll = scroll.auto_shrink([false, true]);
             scroll.show(ui, |ui| {
                 // Which profile is edited, and the actions on profiles, in one row that wraps
                 // in a narrow window so the buttons stay visible.
@@ -1536,7 +1540,8 @@ impl App {
                 ui.separator();
                 self.edit = self.edit.min(self.config.profiles.len() - 1);
                 let p = &mut self.config.profiles[self.edit];
-                let field = 320.0;
+                // Fields take the window's width beside the labels, with a floor for narrow windows.
+                let field = (ui.available_width() - 110.0).max(160.0);
                 egui::Grid::new("profile_form").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label(t!("profiles.name"));
                     ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field));
