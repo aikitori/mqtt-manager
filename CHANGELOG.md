@@ -2,7 +2,7 @@
 
 All notable changes to mqtt-manager. Downloads are on the [releases page](https://github.com/aikitori/mqtt-manager/releases).
 
-## Not yet published
+## [0.3.8](https://github.com/aikitori/mqtt-manager/releases/tag/v0.3.8) - 2026-12-01
 
 ### New
 
