@@ -1453,7 +1453,8 @@ impl App {
     /// disconnected tab switches to it right away.
     fn new_profile(&mut self, from: Option<usize>) {
         let mut profile = match from {
-            Some(i) => self.config.profiles[i].clone(),
+            // Without the client id: two connections with the same id kick each other off the broker.
+            Some(i) => Profile { client_id: String::new(), ..self.config.profiles[i].clone() },
             None => Profile::default(),
         };
         let base = match from {
@@ -1501,9 +1502,10 @@ impl App {
             // min_scrolled_height: use the screen height when needed, else shrink to the content.
             let scroll = egui::ScrollArea::both().max_width(w).max_height(h).min_scrolled_height(h);
             scroll.show(ui, |ui| {
-                // Which profile is edited, and the actions on profiles, in one row.
+                // Which profile is edited, and the actions on profiles, in one row that wraps
+                // in a narrow window so the buttons stay visible.
                 let mut action = None;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t!("profiles.editing")).strong());
                     let current = self.config.profiles.get(self.edit).map_or(String::new(), |p| p.name.clone());
                     egui::ComboBox::from_id_salt("edit_profile").selected_text(current).width(200.0).show_ui(
